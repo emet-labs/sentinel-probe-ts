@@ -8,8 +8,10 @@
 //   - enforces ASK_AND_BLOCK specs via the decision endpoint (ADR-0023 bounded fragment)
 //   - reads source-tier from deployment config (ADR-0022, never hard-coded)
 //
-// The live SagaShop integration test is blocked on #10 (tracer bullet delivering a running
-// Sentinel server). The SDK itself + unit tests against the proto contract are buildable now.
+// The live SagaShop integration test is blocked on #22 (enforcement decision seam) and #23
+// (production OTLP Adapter). #10 closed by delivering a pure library evaluator, not a running
+// Sentinel server, so it is no longer the blocker: no SentinelDecisionService is served anywhere
+// in this repo. The SDK itself + unit tests against the proto contract are buildable now.
 
 // Client
 export { ProbeClient, type ProbeClientConfig } from "./client/probe-client";

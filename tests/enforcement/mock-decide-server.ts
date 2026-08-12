@@ -4,7 +4,6 @@ import type {
   DecideResponse,
   SpecificationDecision,
   DecisionAction,
-  FailMode,
 } from "../../src/generated";
 import {
   DecideResponseSchema,
@@ -33,11 +32,6 @@ export interface MockDecideOptions {
   sequence?: DecideResponse[];
   /** If set, decide() throws this error instead of returning. */
   throw?: Error;
-  /** Override the fail mode accepted contract. Default: FailMode.OPEN for all specs. */
-  acceptedFailModeFor?: (spec: {
-    failMode: FailMode;
-    specificationId: string;
-  }) => FailMode;
 }
 
 export function createMockDecideServer(
@@ -77,10 +71,6 @@ export function createMockDecideServer(
         requestId: request.requestId,
         action: 1, // DecisionAction.PERMIT
       });
-    },
-
-    get acceptedFailModeFor() {
-      return opts.acceptedFailModeFor ?? (() => FailMode.OPEN as FailMode);
     },
   };
 }

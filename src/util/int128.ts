@@ -4,10 +4,6 @@ import { Int128Schema } from "../generated";
 
 /**
  * Decode an Int128 (high sfixed64 signed + low fixed64 unsigned) into a bigint.
- * Value = high * 2^64 + low, with high interpreted as signed two's complement.
- */
-/**
- * Decode an Int128 (high sfixed64 signed + low fixed64 unsigned) into a bigint.
  * Value = high * 2^64 + low, where high is already signed (sfixed64) and low is unsigned (fixed64).
  */
 export function int128ToBigint(int128: Int128): bigint {

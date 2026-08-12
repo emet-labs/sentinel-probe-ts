@@ -15,7 +15,7 @@
     }
   },
   "scripts": {
-    "prebuild": "cd ../.. && buf generate --template sdk/typescript/buf.gen.typescript.yaml",
+    "prebuild": "test -f ../../.generated/typescript/sentinel/model/v1/common_pb.ts || (cd ../.. && buf generate --template sdk/typescript/buf.gen.typescript.yaml)",
     "build": "npm run prebuild && tsc -b tsconfig.build.json",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",

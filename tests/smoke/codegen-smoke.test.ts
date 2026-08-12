@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { create } from "@bufbuild/protobuf";
 import {
+  type ProducerEvent,
   ProducerEventSchema,
-  ProducerEvent,
   SentinelDecisionService,
   SourceTier,
   DecisionAction,

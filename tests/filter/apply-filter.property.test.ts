@@ -16,6 +16,13 @@ import type {
   AttributeEntry,
 } from "../../src/generated";
 
+// Pinned run parameters: fast-check's default seed is Date.now() ^ Math.random(),
+// which reads the wall clock and makes every run nondeterministic. Pinning the
+// seed keeps this property test deterministic and clock-free at test time
+// (issue #9's harness hermeticity contract) and makes any rare-input failure
+// reproducible.
+const PROPERTY_RUN_PARAMETERS = { seed: 0, numRuns: 200 } as const;
+
 // Generators
 
 const kindArb = fc
@@ -141,6 +148,7 @@ describe("applyFilter soundness property (ADR-0006)", () => {
           expect(result).toBeNull();
         }
       }),
+      PROPERTY_RUN_PARAMETERS,
     );
   });
 
@@ -154,6 +162,7 @@ describe("applyFilter soundness property (ADR-0006)", () => {
           );
         }
       }),
+      PROPERTY_RUN_PARAMETERS,
     );
   });
 });

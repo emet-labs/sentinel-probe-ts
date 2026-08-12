@@ -6,8 +6,16 @@
   "engines": {
     "node": ">=24.12.0"
   },
+  "main": "dist/sdk/typescript/src/index.js",
+  "types": "dist/sdk/typescript/src/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/sdk/typescript/src/index.js",
+      "types": "./dist/sdk/typescript/src/index.d.ts"
+    }
+  },
   "scripts": {
-    "prebuild": "buf generate --template buf.gen.typescript.yaml",
+    "prebuild": "cd ../.. && buf generate --template sdk/typescript/buf.gen.typescript.yaml",
     "build": "npm run prebuild && tsc -b tsconfig.build.json",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",

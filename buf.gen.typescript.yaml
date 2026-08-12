@@ -1,0 +1,13 @@
+# sdk/typescript/buf.gen.typescript.yaml — TypeScript-only codegen for the Probe SDK.
+# Deliberately NOT the repo-root buf.gen.yaml: this runs only the bufbuild/es plugin,
+# sets clean: false (never touches the committed gen/rust/ output), and has no dependency
+# on the gitignored .tools/protoc-gen-elixir binary.
+version: v2
+clean: false
+inputs:
+  - directory: proto
+plugins:
+  - remote: buf.build/bufbuild/es:v2.10.0
+    revision: 1
+    out: .generated/typescript
+    opt: target=ts

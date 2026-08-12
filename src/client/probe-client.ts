@@ -3,7 +3,6 @@ import { create } from "@bufbuild/protobuf";
 import type { EventFilter, ProducerEvent, DecideRequest } from "../generated";
 import { DecideRequestSchema } from "../generated";
 import { createFilterStore, type FilterStore } from "./filter-store";
-import { createSentinelTransport } from "./transport";
 
 export interface ProbeClientConfig {
   sourceHandle: string; // the Probe's source_handle, used in DecideRequest.source_handle
@@ -15,20 +14,13 @@ export class ProbeClient {
   private readonly store: FilterStore;
   private readonly config: ProbeClientConfig;
 
-  constructor(config: ProbeClientConfig, transport?: Transport) {
+  constructor(config: ProbeClientConfig, transport: Transport) {
     this.config = config;
     this.store = createFilterStore(config.initialFilter);
-    // transport is injected; if not provided, create a default one (for convenience in tests)
-    if (transport) {
-      this.transport = transport;
-    } else {
-      this.transport = createSentinelTransport({
-        baseUrl: config.sentinelBaseUrl,
-      });
-    }
+    this.transport = transport;
   }
 
-  private transport: Transport;
+  private readonly transport: Transport;
 
   /** Current EventFilter for this source (may be undefined before first refresh). Stable reference. */
   currentFilter(): EventFilter | undefined {

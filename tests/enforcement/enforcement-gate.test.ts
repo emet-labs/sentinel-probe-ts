@@ -318,7 +318,7 @@ describe("enforcementGate", () => {
     expect(result.kind).toBe("fail-open-permit");
   });
 
-  it("S5: no filter held → fail-open-permit, no decide call", async () => {
+  it("S5: no filter held → no-filter (fail-open), no decide call", async () => {
     const mock = createMockDecideServer();
     const result = await enforcementGate(
       makeEvent("transfer.initiated"),
@@ -327,15 +327,12 @@ describe("enforcementGate", () => {
       makeDeps(mock, 0n),
       opts,
     );
-    expect(result.kind).toBe("fail-open-permit");
-    if (result.kind === "fail-open-permit") {
-      expect(result.reason).toBe("no-filter");
-    }
+    expect(result.kind).toBe("no-filter");
     expect(result.filterEpoch).toBeUndefined();
     expect(mock.callCount).toBe(0);
   });
 
-  it("S5: filter held, epoch unset → fail-open-permit", async () => {
+  it("S5: filter held, epoch unset → no-filter (fail-open)", async () => {
     const mock = createMockDecideServer();
     const filterNoEpoch = create(EventFilterSchema, {
       specifications: [askBlockSpec],
@@ -347,10 +344,7 @@ describe("enforcementGate", () => {
       makeDeps(mock, 0n),
       opts,
     );
-    expect(result.kind).toBe("fail-open-permit");
-    if (result.kind === "fail-open-permit") {
-      expect(result.reason).toBe("no-filter");
-    }
+    expect(result.kind).toBe("no-filter");
     expect(mock.callCount).toBe(0);
   });
 

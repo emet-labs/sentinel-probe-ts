@@ -44,7 +44,6 @@ function makeSpan(opts: {
     droppedLinksCount: 0,
   } as ReadableSpan;
 }
-/* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
 
 function makeCtx(
   span: ReadableSpan,
@@ -117,6 +116,21 @@ describe("spanToEvent", () => {
     const event = spanToEvent(makeCtx(span));
     const attr = event.attributes.find((a) => a.key === "rate");
     expect(attr?.value?.value).toEqual({ case: "doubleValue", value: 3.14 });
+  });
+
+  it("maps Uint8Array to bytes_value (S2)", () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const attrs: Record<string, unknown> = { payload: bytes };
+    const span = makeSpan({
+      name: "test",
+      attributes: attrs as Attributes,
+    });
+    const event = spanToEvent(makeCtx(span));
+    const attr = event.attributes.find((a) => a.key === "payload");
+    expect(attr?.value?.value?.case).toBe("bytesValue");
+    if (attr?.value?.value?.case === "bytesValue") {
+      expect(attr.value.value.value).toEqual(bytes);
+    }
   });
 
   it("maps array attributes to array_value", () => {
@@ -233,14 +247,44 @@ describe("spanToEvent causal predecessors (B3)", () => {
     ]);
   });
 
-  it("falls back to spanId hex when sentinel.event.id is missing from link (malformed producer)", () => {
+  it("falls back to spanId hex when sentinel.event.id is missing from link (malformed producer) and calls onMalformedLink", () => {
     const linkSpanId = "ab".padEnd(16, "0");
     const link: Link = {
       context: { traceId: "t".repeat(32), spanId: linkSpanId, traceFlags: 0 },
     };
     const span = makeSpan({ name: "child", links: [link] });
-    const event = spanToEvent(makeCtx(span));
+    const malformed: { source: string; spanId: string }[] = [];
+    const event = spanToEvent(
+      makeCtx(span, {
+        onMalformedLink: (source, spanId) => malformed.push({ source, spanId }),
+      }),
+    );
     expect(event.causalPredecessorIds).toContain(linkSpanId);
+    expect(malformed).toHaveLength(1);
+    expect(malformed[0]!.source).toBe("link");
+    expect(malformed[0]!.spanId).toBe(linkSpanId);
+  });
+
+  it("falls back to parent spanId when sentinel.parent.event.id is absent and calls onMalformedLink", () => {
+    const parentSpanId = "parent123".padEnd(16, "0");
+    const span = makeSpan({
+      name: "child",
+      parentSpanContext: {
+        traceId: "t".repeat(32),
+        spanId: parentSpanId,
+        traceFlags: 0,
+      },
+    });
+    const malformed: { source: string; spanId: string }[] = [];
+    const event = spanToEvent(
+      makeCtx(span, {
+        onMalformedLink: (source, spanId) => malformed.push({ source, spanId }),
+      }),
+    );
+    expect(event.causalPredecessorIds).toContain(parentSpanId);
+    expect(malformed).toHaveLength(1);
+    expect(malformed[0]!.source).toBe("parent");
+    expect(malformed[0]!.spanId).toBe(parentSpanId);
   });
 
   it("falls back to parentSpanContext.spanId when sentinel.parent.event.id is absent", () => {

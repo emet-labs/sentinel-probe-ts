@@ -14,6 +14,7 @@ import {
 import { create } from "@bufbuild/protobuf";
 import { DecideRequestSchema } from "../generated";
 import { remainingTransportBudgetNs } from "./monotonic-budget";
+import { specSelects } from "../filter/apply-filter";
 
 export type GateOutcome =
   | { kind: "permit"; filterEpoch: bigint | undefined }
@@ -29,7 +30,7 @@ export type GateOutcome =
       reason: string;
       filterEpoch: bigint | undefined;
     }
-  | { kind: "fail-open-permit"; reason: "no-filter"; filterEpoch: undefined };
+  | { kind: "no-filter"; filterEpoch: undefined };
 
 export interface EnforcementGateDeps {
   decide(request: DecideRequest): Promise<DecideResponse>;
@@ -62,11 +63,7 @@ export async function enforcementGate(
 ): Promise<GateOutcome> {
   // 1. No-filter guard (S5).
   if (filter === undefined || filter.epoch === undefined) {
-    return {
-      kind: "fail-open-permit",
-      reason: "no-filter",
-      filterEpoch: undefined,
-    };
+    return { kind: "no-filter", filterEpoch: undefined };
   }
 
   const filterEpoch = filter.epoch;
@@ -201,14 +198,6 @@ function computeAggregateFailMode(
 
 function isAskAndBlock(spec: SpecificationFilter): boolean {
   return spec.eventMatch?.deliveryMode === DeliveryMode.ASK_AND_BLOCK;
-}
-
-function specSelects(spec: SpecificationFilter, event: ProducerEvent): boolean {
-  const match = spec.eventMatch;
-  if (match === undefined) return true;
-  const kinds = match.eventKinds;
-  if (kinds.length === 0) return true;
-  return kinds.includes(event.kind);
 }
 
 // Re-export types for the public API

@@ -23,13 +23,13 @@ import {
   AttributeMapSchema,
   OccurrenceTimeSchema,
   Int128Schema,
+  Sensitivity as SensitivityEnum,
 } from "../generated";
 import { hrTimeToNanoseconds } from "../util/int128";
 
 // Reserved attribute keys — never included in ProducerEvent.attributes
 const SENTINEL_EVENT_ID = "sentinel.event.id";
 const SENTINEL_PARENT_EVENT_ID = "sentinel.parent.event.id";
-
 export interface SpanContext {
   span: ReadableSpan;
   sequence?: SequenceCoordinate;
@@ -38,6 +38,12 @@ export interface SpanContext {
   claimedCapabilities?: SourceCapability[];
   claimedSensitivity?: Sensitivity;
   eventId: string; // the reserved sentinel.event.id from span attributes
+  /**
+   * Called when a causal predecessor falls back to spanId hex because
+   * sentinel.event.id / sentinel.parent.event.id is missing from the
+   * link/parent attributes (a producer contract violation — B3).
+   */
+  onMalformedLink?: (source: "parent" | "link", spanId: string) => void;
 }
 
 /**
@@ -65,7 +71,10 @@ export function spanToEvent(ctx: SpanContext): ProducerEvent {
   const attributes = mapAttributes(span.attributes);
 
   // Causal predecessors: from links + parent (B3 contract)
-  const causalPredecessorIds = collectCausalPredecessors(span);
+  const causalPredecessorIds = collectCausalPredecessors(
+    span,
+    ctx.onMalformedLink,
+  );
 
   return create(ProducerEventSchema, {
     id: ctx.eventId,
@@ -76,7 +85,7 @@ export function spanToEvent(ctx: SpanContext): ProducerEvent {
     occurrenceTime,
     attributes,
     claimedCapabilities: ctx.claimedCapabilities ?? [],
-    claimedSensitivity: ctx.claimedSensitivity ?? 0, // Sensitivity.UNSPECIFIED
+    claimedSensitivity: ctx.claimedSensitivity ?? SensitivityEnum.UNSPECIFIED,
     causalPredecessorIds,
   });
 }
@@ -109,7 +118,7 @@ function mapAttributes(attrs: Attributes): AttributeEntry[] {
 }
 
 function mapOtelValue(
-  value: OtelAttrValue | null | undefined,
+  value: OtelAttrValue | Uint8Array | null | undefined,
 ): AttributeValue | undefined {
   if (value === null || value === undefined) return undefined;
   if (typeof value === "string") {
@@ -125,7 +134,7 @@ function mapOtelValue(
   if (typeof value === "number") {
     if (Number.isInteger(value)) {
       return create(AttributeValueSchema, {
-        value: { case: "integerValue", value: BigInt(Math.trunc(value)) },
+        value: { case: "integerValue", value: BigInt(value) },
       });
     }
     return create(AttributeValueSchema, {
@@ -145,7 +154,13 @@ function mapOtelValue(
       value: { case: "arrayValue", value: array },
     });
   }
-  // OTel AttributeValue doesn't include plain objects, but handle defensively
+  // OTel AttributeValue doesn't include plain objects, but handle defensively.
+  // Check for Uint8Array first (S2) — it's typeof "object" but should be bytes_value.
+  if (typeof value === "object" && value instanceof Uint8Array) {
+    return create(AttributeValueSchema, {
+      value: { case: "bytesValue", value },
+    });
+  }
   if (typeof value === "object") {
     const entries: AttributeEntry[] = [];
     for (const [k, v] of Object.entries(
@@ -164,7 +179,10 @@ function mapOtelValue(
   return undefined;
 }
 
-function collectCausalPredecessors(span: ReadableSpan): string[] {
+function collectCausalPredecessors(
+  span: ReadableSpan,
+  onMalformedLink?: (source: "parent" | "link", spanId: string) => void,
+): string[] {
   const predecessors: string[] = [];
 
   // Parent: read "sentinel.parent.event.id" from the child span's own attributes
@@ -172,8 +190,10 @@ function collectCausalPredecessors(span: ReadableSpan): string[] {
   if (typeof parentEventId === "string") {
     predecessors.push(parentEventId);
   } else if (span.parentSpanContext) {
-    // Fallback: use parent spanId hex — flagged as malformed producer contract
-    predecessors.push(span.parentSpanContext.spanId);
+    // Fallback: use parent spanId hex — flag as malformed producer contract (B3)
+    const spanId = span.parentSpanContext.spanId;
+    predecessors.push(spanId);
+    onMalformedLink?.("parent", spanId);
   }
 
   // Links: read sentinel.event.id from each link's own attributes (B3)
@@ -182,8 +202,10 @@ function collectCausalPredecessors(span: ReadableSpan): string[] {
     if (typeof linkEventId === "string") {
       predecessors.push(linkEventId);
     } else {
-      // Fallback: use linked spanId hex — flagged as malformed producer contract
-      predecessors.push(link.context.spanId);
+      // Fallback: use linked spanId hex — flag as malformed producer contract (B3)
+      const linkSpanId = link.context.spanId;
+      predecessors.push(linkSpanId);
+      onMalformedLink?.("link", linkSpanId);
     }
   }
 

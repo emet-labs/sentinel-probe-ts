@@ -70,7 +70,10 @@ export function applyFilter(
 }
 
 /** A SpecificationFilter selects `event` iff its EventMatch's event_kinds is empty OR includes event.kind. */
-function specSelects(spec: SpecificationFilter, event: ProducerEvent): boolean {
+export function specSelects(
+  spec: SpecificationFilter,
+  event: ProducerEvent,
+): boolean {
   const match = spec.eventMatch;
   if (match === undefined) return true; // no EventMatch → selects all (defensive)
   const kinds = match.eventKinds;

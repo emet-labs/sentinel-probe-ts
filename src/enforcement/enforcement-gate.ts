@@ -11,6 +11,8 @@ import {
   FailMode,
   type SpecificationDecision,
 } from "../generated";
+import { create } from "@bufbuild/protobuf";
+import { DecideRequestSchema } from "../generated";
 import { remainingTransportBudgetNs } from "./monotonic-budget";
 
 export type GateOutcome =
@@ -96,14 +98,14 @@ export async function enforcementGate(
   }
 
   // 6. Build DecideRequest
-  const request: DecideRequest = {
+  const request = create(DecideRequestSchema, {
     requestId: opts.requestId,
     idempotencyKey: opts.idempotencyKey,
     sourceHandle: opts.sourceHandle,
     filterEpoch,
     producerEvent: event,
     remainingTransportBudgetNanoseconds: remainingBudget,
-  };
+  });
 
   // 7. Call decide, wrap in try/catch
   try {

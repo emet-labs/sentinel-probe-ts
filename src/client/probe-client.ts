@@ -1,5 +1,7 @@
 import type { Transport } from "@connectrpc/connect";
+import { create } from "@bufbuild/protobuf";
 import type { EventFilter, ProducerEvent, DecideRequest } from "../generated";
+import { DecideRequestSchema } from "../generated";
 import { createFilterStore, type FilterStore } from "./filter-store";
 import { createSentinelTransport } from "./transport";
 
@@ -60,14 +62,14 @@ export class ProbeClient {
     remainingBudgetNs: bigint | undefined,
   ): DecideRequest {
     const epoch = this.store.getEpoch();
-    return {
+    return create(DecideRequestSchema, {
       requestId,
       idempotencyKey,
       sourceHandle: this.config.sourceHandle,
       filterEpoch: epoch,
       producerEvent: event,
       remainingTransportBudgetNanoseconds: remainingBudgetNs,
-    };
+    });
   }
 
   /** Expose the transport for the enforcement gate to create a Connect client. */

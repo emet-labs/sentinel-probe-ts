@@ -7,5 +7,5 @@ export interface TransportOptions {
 }
 
 export function createSentinelTransport(opts: TransportOptions): Transport {
-  return createConnectTransport({ baseUrl: opts.baseUrl });
+  return createConnectTransport({ baseUrl: opts.baseUrl, httpVersion: "2" });
 }

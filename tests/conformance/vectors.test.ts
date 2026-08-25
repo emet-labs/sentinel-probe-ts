@@ -44,9 +44,6 @@ const eventMatch = z
   .object({
     event_kinds: z.array(z.string()),
     delivery_mode: z.enum(["ship_async", "ask_and_block"]),
-    evaluation_mode: z.literal("enforce"),
-    readiness: z.literal("active"),
-    latency_budget_ns: decimal,
     projected_attribute_keys: z.array(z.string()),
   })
   .strict();

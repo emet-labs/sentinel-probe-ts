@@ -12,6 +12,25 @@ export function remainingTransportBudgetNs(
   deadlineNs: bigint,
   nowNs: bigint,
 ): bigint {
-  const remaining = deadlineNs - nowNs;
-  return remaining < 0n ? 0n : remaining;
+  return monotonicDeltaNs(nowNs, deadlineNs) ?? 0n;
+}
+
+const MODULUS = 1n << 64n;
+const HALF_RANGE = 1n << 63n;
+
+function low64(value: bigint): bigint {
+  const result = value % MODULUS;
+  return result < 0n ? result + MODULUS : result;
+}
+
+export function monotonicDeltaNs(from: bigint, to: bigint): bigint | undefined {
+  const delta = (low64(to) - low64(from) + MODULUS) % MODULUS;
+  return delta < HALF_RANGE ? delta : undefined;
+}
+
+export interface BudgetState { anchorNs: bigint; budgetNs: bigint }
+
+export function remainingBudget(state: BudgetState, nowNs: bigint): bigint {
+  const elapsed = monotonicDeltaNs(state.anchorNs, nowNs);
+  return elapsed === undefined || elapsed >= state.budgetNs ? 0n : state.budgetNs - elapsed;
 }

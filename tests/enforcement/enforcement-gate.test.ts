@@ -10,6 +10,8 @@ import {
   DecisionAction,
   DeliveryMode,
   FailMode,
+  EvaluationMode,
+  Readiness,
   UnresolvedReason,
 } from "../../src/generated";
 import {
@@ -46,6 +48,9 @@ function makeSpec(
       deliveryMode,
     }),
     failMode,
+    evaluationMode: EvaluationMode.ENFORCE,
+    readiness: Readiness.ACTIVE,
+    latencyBudgetNanoseconds: 10_000n,
   });
 }
 

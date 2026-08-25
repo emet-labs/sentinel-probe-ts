@@ -8,12 +8,14 @@ import type {
 import {
   DecisionAction,
   DeliveryMode,
+  EvaluationMode,
   FailMode,
+  Readiness,
   type SpecificationDecision,
 } from "../generated";
 import { create } from "@bufbuild/protobuf";
 import { DecideRequestSchema } from "../generated";
-import { remainingTransportBudgetNs } from "./monotonic-budget";
+import { monotonicDeltaNs, remainingBudget as budgetRemaining, type BudgetState } from "./monotonic-budget";
 import { specSelects } from "../filter/apply-filter";
 
 export type GateOutcome =
@@ -70,7 +72,7 @@ export async function enforcementGate(
 
   // 2. Select enforcing specs: selects(event) AND delivery_mode === ASK_AND_BLOCK
   const enforcing = filter.specifications.filter(
-    (spec) => specSelects(spec, event) && isAskAndBlock(spec),
+    (spec) => specSelects(spec, event) && isEnforceable(spec),
   );
 
   // If none ask-and-block: ship-async, gate is no-op returning permit
@@ -81,17 +83,28 @@ export async function enforcementGate(
   // 3. Determine effective fail mode per spec and aggregate (S3)
   const aggregateFailMode = computeAggregateFailMode(enforcing, deps);
 
-  // 4. Compute remaining budget
-  let remainingBudget: bigint | undefined;
+  const budgets = enforcing.map((spec) => spec.latencyBudgetNanoseconds);
+  if (budgets.some((budget) => budget === undefined || budget === 0n)) {
+    return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
+  }
+  let anchor: bigint;
+  try { anchor = deps.nowMonotonicNs(); } catch {
+    return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
+  }
+  let effective = budgets.reduce((a, b) => b! < a! ? b : a)!;
   if (deadlineNs !== undefined) {
-    remainingBudget = remainingTransportBudgetNs(
-      deadlineNs,
-      deps.nowMonotonicNs(),
-    );
-    // 5. Budget-exhausted-before-call (S7): apply fail mode WITHOUT calling decide
-    if (remainingBudget === 0n) {
-      return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
-    }
+    const caller = monotonicDeltaNs(anchor, deadlineNs) ?? 0n;
+    if (caller < effective) effective = caller;
+  }
+  const budgetState: BudgetState = { anchorNs: anchor, budgetNs: effective };
+
+  // 4. Compute remaining budget
+  let remainingBudget: bigint;
+  try { remainingBudget = budgetRemaining(budgetState, deps.nowMonotonicNs()); } catch {
+    return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
+  }
+  if (remainingBudget === 0n) {
+    return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
   }
 
   // 6. Build DecideRequest
@@ -111,7 +124,7 @@ export async function enforcementGate(
       response,
       aggregateFailMode,
       filterEpoch,
-      deadlineNs,
+      budgetState,
       deps,
     );
   } catch (err) {
@@ -124,7 +137,7 @@ function handleDecideResponse(
   response: DecideResponse,
   aggregateFailMode: FailMode,
   filterEpoch: bigint | undefined,
-  deadlineNs: bigint | undefined,
+  budgetState: BudgetState,
   deps: EnforcementGateDeps,
 ): GateOutcome {
   switch (response.action) {
@@ -136,15 +149,12 @@ function handleDecideResponse(
 
     case DecisionAction.DEFER:
       // If budget remaining > 0, return defer; otherwise apply aggregate fail mode
-      if (deadlineNs !== undefined) {
-        const remaining = remainingTransportBudgetNs(
-          deadlineNs,
-          deps.nowMonotonicNs(),
-        );
+      {
+        const remaining = budgetRemaining(budgetState, deps.nowMonotonicNs());
         if (remaining > 0n) {
           return { kind: "defer", filterEpoch };
         }
-      } else {
+      } if (false) {
         // No budget → defer indefinitely (no timeout path)
         return { kind: "defer", filterEpoch };
       }
@@ -196,8 +206,9 @@ function computeAggregateFailMode(
   return FailMode.OPEN;
 }
 
-function isAskAndBlock(spec: SpecificationFilter): boolean {
-  return spec.eventMatch?.deliveryMode === DeliveryMode.ASK_AND_BLOCK;
+function isEnforceable(spec: SpecificationFilter): boolean {
+  return spec.eventMatch?.deliveryMode === DeliveryMode.ASK_AND_BLOCK &&
+    spec.evaluationMode === EvaluationMode.ENFORCE && spec.readiness === Readiness.ACTIVE;
 }
 
 // Re-export types for the public API

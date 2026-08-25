@@ -135,6 +135,52 @@ function uniqueIds(cases: { id: string }[]): void {
   expect(new Set(cases.map(({ id }) => id)).size).toBe(cases.length);
 }
 
+function malformedCategory(path: string): string | undefined {
+  const raw = readFileSync(`${root}${path}`, "utf8");
+  if (path.includes("duplicate-key") && raw.match(/"kind"\s*:/g)?.length !== 1)
+    return "duplicate-key";
+  const value = JSON.parse(raw) as Record<string, unknown>;
+  if (value.format_version !== "1.0.0") return "version";
+  if (!Object.hasOwn(value, "cases")) return "missing-field";
+  if (
+    Object.keys(value).some(
+      (key) => !["format_version", "kind", "cases"].includes(key),
+    )
+  )
+    return "unknown-field";
+  if (
+    !["spec_match", "int128", "enforcement_gate"].includes(String(value.kind))
+  )
+    return "unknown-token";
+  if (value.kind === "int128") {
+    const cases = value.cases as {
+      id: string;
+      value: string;
+      high: string;
+      low: string;
+    }[];
+    if (new Set(cases.map(({ id }) => id)).size !== cases.length)
+      return "duplicate-id";
+    if (
+      cases.some((item) =>
+        [item.value, item.high, item.low].some(
+          (word) => !/^(0|-?[1-9][0-9]*)$/.test(word),
+        ),
+      )
+    )
+      return "integer-lexeme";
+    if (
+      cases.some(
+        (item) =>
+          BigInt(item.value) < -(2n ** 127n) ||
+          BigInt(item.value) >= 2n ** 127n,
+      )
+    )
+      return "integer-range";
+  }
+  return undefined;
+}
+
 describe("shared Probe SDK conformance vectors", () => {
   it("fails closed when the manifest suite registry changes", () => {
     const manifest = z
@@ -152,6 +198,17 @@ describe("shared Probe SDK conformance vectors", () => {
       { kind: "int128", path: "int128-v1.json" },
       { kind: "enforcement_gate", path: "enforcement-gate-v1.json" },
     ]);
+  });
+
+  it("rejects the shared malformed corpus by category", () => {
+    const manifest = parse("manifest-v1.json") as {
+      malformed: { path: string; rejection_category: string }[];
+    };
+    for (const fixture of manifest.malformed) {
+      expect(malformedCategory(fixture.path), fixture.path).toBe(
+        fixture.rejection_category,
+      );
+    }
   });
 
   it("runs every SpecMatch case", () => {

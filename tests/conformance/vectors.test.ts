@@ -9,9 +9,11 @@ import {
   DecideResponseSchema,
   EventMatchSchema,
   EventFilterSchema,
+  EvaluationMode,
   FailMode,
   Int128Schema,
   ProducerEventSchema,
+  Readiness,
   SpecificationFilterSchema,
 } from "../../src/generated";
 import { specSelects } from "../../src/filter/apply-filter";
@@ -42,6 +44,9 @@ const eventMatch = z
   .object({
     event_kinds: z.array(z.string()),
     delivery_mode: z.enum(["ship_async", "ask_and_block"]),
+    evaluation_mode: z.literal("enforce"),
+    readiness: z.literal("active"),
+    latency_budget_ns: decimal,
     projected_attribute_keys: z.array(z.string()),
   })
   .strict();
@@ -228,6 +233,9 @@ describe("shared Probe SDK conformance vectors", () => {
                     fixture.fail_mode === "closed"
                       ? FailMode.CLOSED
                       : FailMode.OPEN,
+                  evaluationMode: EvaluationMode.ENFORCE,
+                  readiness: Readiness.ACTIVE,
+                  latencyBudgetNanoseconds: BigInt(fixture.latency_budget_ns),
                   eventMatch: create(EventMatchSchema, {
                     eventKinds: fixture.event_kinds,
                     deliveryMode:

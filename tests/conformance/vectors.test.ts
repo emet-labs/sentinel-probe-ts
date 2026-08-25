@@ -72,6 +72,24 @@ function uniqueIds(cases: { id: string }[]): void {
 }
 
 describe("shared Probe SDK conformance vectors", () => {
+  it("fails closed when the manifest suite registry changes", () => {
+    const manifest = z
+      .object({
+        format_version: z.literal("1.0.0"),
+        suites: z.array(
+          z.object({ kind: z.string(), path: z.string() }).strict(),
+        ),
+        malformed: z.array(z.unknown()),
+      })
+      .strict()
+      .parse(parse("manifest-v1.json"));
+    expect(manifest.suites).toEqual([
+      { kind: "spec_match", path: "spec-match-v1.json" },
+      { kind: "int128", path: "int128-v1.json" },
+      { kind: "enforcement_gate", path: "enforcement-gate-v1.json" },
+    ]);
+  });
+
   it("runs every SpecMatch case", () => {
     const suite = specSuite.parse(parse("spec-match-v1.json"));
     uniqueIds(suite.cases);

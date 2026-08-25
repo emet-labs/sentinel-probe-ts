@@ -294,7 +294,7 @@ describe("enforcementGate", () => {
     expect(mock.lastRequest?.remainingTransportBudgetNanoseconds).toBe(5000n);
   });
 
-  it("S6: no budget (deadline undefined), decide resolves PERMIT", async () => {
+  it("uses the Specification budget when caller deadline is undefined", async () => {
     const mock = createMockDecideServer({
       response: makeResponse(DecisionAction.PERMIT),
     });
@@ -308,7 +308,7 @@ describe("enforcementGate", () => {
     expect(result.kind).toBe("permit");
     expect(
       mock.lastRequest?.remainingTransportBudgetNanoseconds,
-    ).toBeUndefined();
+    ).toBe(10_000n);
   });
 
   it("S6: no budget, transport error, fail-open", async () => {

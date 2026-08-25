@@ -7,6 +7,11 @@
  * remaining_transport_budget_nanoseconds is a local monotonic-clock-relative budget (proto
  * comment on DecideRequest.remaining_transport_budget_nanoseconds); it is NEVER an absolute
  * deadline from another clock domain.
+ *
+ * @deprecated Not called from the enforcement gate path since the effective budget became a
+ * minimum over an anchor+relative-budget pair (`BudgetState`/`remainingBudget`, below) rather
+ * than a single absolute deadline. Kept for API stability and exercised only by its own unit
+ * tests; new code should use `remainingBudget`.
  */
 export function remainingTransportBudgetNs(
   deadlineNs: bigint,

@@ -59,6 +59,10 @@ export interface EnforcementGateOptions {
  * - Builds a DecideRequest with the ProducerEvent + remaining_transport_budget_nanoseconds,
  *   calls decide(), and honors the DecideResponse.action.
  * - On transport error, timeout (budget exhausted), or DEFER: apply the aggregate fail mode (S3).
+ * - The clock is read at exactly three sites — the anchor, the pre-call remaining budget, and
+ *   the post-DEFER re-check. A throw at any of them applies the aggregate fail mode with the
+ *   bare reason `clock-unavailable`. TypeScript's recoverable-fault class is "any thrown
+ *   value", so nothing escapes this gate from an unusable clock.
  */
 export async function enforcementGate(
   event: ProducerEvent,
@@ -125,20 +129,25 @@ export async function enforcementGate(
     remainingTransportBudgetNanoseconds: remainingBudget,
   });
 
-  // 7. Call decide, wrap in try/catch
+  // 7. Ask. The try covers ONLY the await: a bug inside handleDecideResponse must not be
+  //    relabelled as a transport error, and its own clock read degrades with its own reason.
+  //    Mirrors Gate.cs:192-213, where the catch wraps the awaited Decide alone.
+  let response: DecideResponse;
   try {
-    const response = await deps.decide(request);
-    return handleDecideResponse(
-      response,
-      aggregateFailMode,
-      filterEpoch,
-      budgetState,
-      deps,
-    );
+    response = await deps.decide(request);
   } catch (err) {
     const reason = err instanceof Error ? err.message : "transport-error";
     return applyFailMode(aggregateFailMode, reason, filterEpoch);
   }
+
+  // 8. Honour the answer.
+  return handleDecideResponse(
+    response,
+    aggregateFailMode,
+    filterEpoch,
+    budgetState,
+    deps,
+  );
 }
 
 function handleDecideResponse(
@@ -158,7 +167,21 @@ function handleDecideResponse(
     case DecisionAction.DEFER:
       // If budget remaining > 0, return defer; otherwise apply aggregate fail mode
       {
-        const remaining = budgetRemaining(budgetState, deps.nowMonotonicNs());
+        // Third and last clock-read site. A clock that survived entry and the pre-call read
+        // can still fail here, and an unusable clock is a degradation, not a transport
+        // failure: the reason is the bare `clock-unavailable` literal the other two sites
+        // already emit, not the clock's error message.
+        let now: bigint;
+        try {
+          now = deps.nowMonotonicNs();
+        } catch {
+          return applyFailMode(
+            aggregateFailMode,
+            "clock-unavailable",
+            filterEpoch,
+          );
+        }
+        const remaining = budgetRemaining(budgetState, now);
         if (remaining > 0n) {
           return { kind: "defer", filterEpoch };
         }

@@ -163,7 +163,8 @@ function handleDecideResponse(
           return { kind: "defer", filterEpoch };
         }
       }
-      // No budget → defer indefinitely (no timeout path)
+      // Budget exhausted while deferred: apply the aggregate fail mode rather than
+      // deferring indefinitely.
       return applyFailMode(
         aggregateFailMode,
         "defer-budget-exhausted",

@@ -309,6 +309,140 @@ describe("enforcementGate", () => {
     expect(mock.lastRequest?.remainingTransportBudgetNanoseconds).toBe(10_000n);
   });
 
+  it("effective budget is the minimum across multiple eligible Specifications", async () => {
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.PERMIT),
+    });
+    const specA = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-a",
+    );
+    specA.latencyBudgetNanoseconds = 50_000n;
+    const specB = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-b",
+    );
+    specB.latencyBudgetNanoseconds = 8_000n;
+    const specC = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-c",
+    );
+    specC.latencyBudgetNanoseconds = 20_000n;
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [specA, specB, specC]),
+      undefined,
+      makeDeps(mock, 0n),
+      opts,
+    );
+    expect(result.kind).toBe("permit");
+    expect(mock.lastRequest?.remainingTransportBudgetNanoseconds).toBe(8_000n);
+  });
+
+  it("DEFER is gated by the minimum eligible Specification budget, not the largest", async () => {
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.DEFER),
+    });
+    const specA = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-a",
+    );
+    specA.latencyBudgetNanoseconds = 20_000n;
+    const specB = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-b",
+    );
+    specB.latencyBudgetNanoseconds = 5_000n;
+    // The clock advances, between entry and the post-response check, past the
+    // smaller (5_000n) budget but not past the larger (20_000n) one. If the gate
+    // picked the max instead of the min, this would still read "budget remaining"
+    // and return defer instead of timing out.
+    let calls = 0;
+    const deps = makeDeps(mock, 0n);
+    deps.nowMonotonicNs = () => {
+      calls++;
+      return calls <= 2 ? 0n : 5_000n;
+    };
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [specA, specB]),
+      undefined,
+      deps,
+      opts,
+    );
+    expect(result.kind).toBe("fail-open-permit");
+    if (result.kind === "fail-open-permit") {
+      expect(result.reason).toBe("defer-budget-exhausted");
+    }
+  });
+
+  it("a smaller caller deadline still bounds the minimum Specification budget", async () => {
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.PERMIT),
+    });
+    const specA = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-a",
+    );
+    specA.latencyBudgetNanoseconds = 50_000n;
+    const specB = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+      "spec-b",
+    );
+    specB.latencyBudgetNanoseconds = 20_000n;
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [specA, specB]),
+      3_000n, // caller deadline is tighter than either Specification's budget
+      makeDeps(mock, 0n),
+      opts,
+    );
+    expect(result.kind).toBe("permit");
+    expect(mock.lastRequest?.remainingTransportBudgetNanoseconds).toBe(3_000n);
+  });
+
+  it("without a caller deadline, DEFER still times out once the Specification budget is exhausted", async () => {
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.DEFER),
+    });
+    // No caller deadline is passed at all: the Specification's own budget must be
+    // enough, on its own, to eventually time out a DEFER. The clock starts at 0 (so
+    // the pre-call budget check passes and the ask happens) and has advanced past the
+    // Specification's 10_000n budget by the time the post-response check runs.
+    let calls = 0;
+    const deps = makeDeps(mock, 0n);
+    deps.nowMonotonicNs = () => {
+      calls++;
+      return calls <= 2 ? 0n : 10_000n;
+    };
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [askBlockSpec]),
+      undefined,
+      deps,
+      opts,
+    );
+    expect(result.kind).toBe("fail-open-permit");
+    if (result.kind === "fail-open-permit") {
+      expect(result.reason).toBe("defer-budget-exhausted");
+    }
+    expect(mock.callCount).toBe(1);
+  });
+
   it("S6: no budget, transport error, fail-open", async () => {
     const mock = createMockDecideServer({ throw: new Error("timeout") });
     const result = await enforcementGate(

@@ -306,9 +306,7 @@ describe("enforcementGate", () => {
       opts,
     );
     expect(result.kind).toBe("permit");
-    expect(
-      mock.lastRequest?.remainingTransportBudgetNanoseconds,
-    ).toBe(10_000n);
+    expect(mock.lastRequest?.remainingTransportBudgetNanoseconds).toBe(10_000n);
   });
 
   it("S6: no budget, transport error, fail-open", async () => {
@@ -401,5 +399,55 @@ describe("enforcementGate", () => {
       opts,
     );
     expect(result.kind).toBe("defer");
+  });
+
+  it.each([
+    [EvaluationMode.SHADOW, Readiness.ACTIVE],
+    [EvaluationMode.DETECT, Readiness.ACTIVE],
+    [EvaluationMode.ENFORCE, Readiness.WARMING],
+  ])("excludes inactive mode/readiness %s/%s", async (mode, readiness) => {
+    const mock = createMockDecideServer();
+    const spec = makeSpec(
+      ["transfer.initiated"],
+      FailMode.CLOSED,
+      DeliveryMode.ASK_AND_BLOCK,
+    );
+    spec.evaluationMode = mode;
+    spec.readiness = readiness;
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [spec]),
+      undefined,
+      makeDeps(mock, 0n, () => FailMode.CLOSED),
+      opts,
+    );
+    expect(result.kind).toBe("permit");
+    expect(mock.callCount).toBe(0);
+  });
+
+  it("treats a missing eligible budget as exhausted without reading clock or deciding", async () => {
+    const mock = createMockDecideServer();
+    const spec = makeSpec(
+      ["transfer.initiated"],
+      FailMode.OPEN,
+      DeliveryMode.ASK_AND_BLOCK,
+    );
+    spec.latencyBudgetNanoseconds = undefined;
+    let clockCalls = 0;
+    const deps = makeDeps(mock, 0n);
+    deps.nowMonotonicNs = () => {
+      clockCalls++;
+      return 0n;
+    };
+    const result = await enforcementGate(
+      makeEvent("transfer.initiated"),
+      makeFilter(epoch, [spec]),
+      undefined,
+      deps,
+      opts,
+    );
+    expect(result.kind).toBe("fail-open-permit");
+    expect(clockCalls).toBe(0);
+    expect(mock.callCount).toBe(0);
   });
 });

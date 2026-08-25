@@ -28,9 +28,14 @@ export function monotonicDeltaNs(from: bigint, to: bigint): bigint | undefined {
   return delta < HALF_RANGE ? delta : undefined;
 }
 
-export interface BudgetState { anchorNs: bigint; budgetNs: bigint }
+export interface BudgetState {
+  anchorNs: bigint;
+  budgetNs: bigint;
+}
 
 export function remainingBudget(state: BudgetState, nowNs: bigint): bigint {
   const elapsed = monotonicDeltaNs(state.anchorNs, nowNs);
-  return elapsed === undefined || elapsed >= state.budgetNs ? 0n : state.budgetNs - elapsed;
+  return elapsed === undefined || elapsed >= state.budgetNs
+    ? 0n
+    : state.budgetNs - elapsed;
 }

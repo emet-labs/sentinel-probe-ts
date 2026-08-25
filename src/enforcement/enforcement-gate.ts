@@ -15,7 +15,11 @@ import {
 } from "../generated";
 import { create } from "@bufbuild/protobuf";
 import { DecideRequestSchema } from "../generated";
-import { monotonicDeltaNs, remainingBudget as budgetRemaining, type BudgetState } from "./monotonic-budget";
+import {
+  monotonicDeltaNs,
+  remainingBudget as budgetRemaining,
+  type BudgetState,
+} from "./monotonic-budget";
 import { specSelects } from "../filter/apply-filter";
 
 export type GateOutcome =
@@ -88,10 +92,12 @@ export async function enforcementGate(
     return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
   }
   let anchor: bigint;
-  try { anchor = deps.nowMonotonicNs(); } catch {
+  try {
+    anchor = deps.nowMonotonicNs();
+  } catch {
     return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
   }
-  let effective = budgets.reduce((a, b) => b! < a! ? b : a)!;
+  let effective = budgets.reduce((a, b) => (b! < a! ? b : a))!;
   if (deadlineNs !== undefined) {
     const caller = monotonicDeltaNs(anchor, deadlineNs) ?? 0n;
     if (caller < effective) effective = caller;
@@ -100,7 +106,9 @@ export async function enforcementGate(
 
   // 4. Compute remaining budget
   let remainingBudget: bigint;
-  try { remainingBudget = budgetRemaining(budgetState, deps.nowMonotonicNs()); } catch {
+  try {
+    remainingBudget = budgetRemaining(budgetState, deps.nowMonotonicNs());
+  } catch {
     return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
   }
   if (remainingBudget === 0n) {
@@ -154,7 +162,8 @@ function handleDecideResponse(
         if (remaining > 0n) {
           return { kind: "defer", filterEpoch };
         }
-      } if (false) {
+      }
+      if (false) {
         // No budget → defer indefinitely (no timeout path)
         return { kind: "defer", filterEpoch };
       }
@@ -207,8 +216,11 @@ function computeAggregateFailMode(
 }
 
 function isEnforceable(spec: SpecificationFilter): boolean {
-  return spec.eventMatch?.deliveryMode === DeliveryMode.ASK_AND_BLOCK &&
-    spec.evaluationMode === EvaluationMode.ENFORCE && spec.readiness === Readiness.ACTIVE;
+  return (
+    spec.eventMatch?.deliveryMode === DeliveryMode.ASK_AND_BLOCK &&
+    spec.evaluationMode === EvaluationMode.ENFORCE &&
+    spec.readiness === Readiness.ACTIVE
+  );
 }
 
 // Re-export types for the public API

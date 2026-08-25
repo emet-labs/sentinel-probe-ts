@@ -5,13 +5,17 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   DeliveryMode,
+  DecisionAction,
+  DecideResponseSchema,
   EventMatchSchema,
+  EventFilterSchema,
   FailMode,
   Int128Schema,
   ProducerEventSchema,
   SpecificationFilterSchema,
 } from "../../src/generated";
 import { specSelects } from "../../src/filter/apply-filter";
+import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { bigintToInt128, int128ToBigint } from "../../src/util/int128";
 
 const root = fileURLToPath(
@@ -57,6 +61,61 @@ const specSuite = z
             .strict(),
           producer_event: z.object({ kind: z.string() }).strict(),
           expected: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+const gateSpec = z
+  .object({
+    id: z.string().min(1),
+    event_kinds: z.array(z.string()),
+    delivery_mode: z.enum(["ship_async", "ask_and_block"]),
+    fail_mode: z.enum(["open", "closed"]),
+    accepted_fail_mode: z.enum(["open", "closed"]),
+  })
+  .strict();
+const gateSuite = z
+  .object({
+    ...header,
+    kind: z.literal("enforcement_gate"),
+    cases: z.array(
+      z
+        .object({
+          id: z.string().min(1),
+          filter: z
+            .object({ epoch: decimal, specifications: z.array(gateSpec) })
+            .strict()
+            .nullable(),
+          event: z.object({ kind: z.string() }).strict(),
+          local_deadline_ns: decimal.nullable(),
+          clock_reads_ns: z.array(decimal),
+          decider: z
+            .object({
+              result: z.enum([
+                "permit",
+                "deny",
+                "defer",
+                "unspecified",
+                "transport_error",
+              ]),
+            })
+            .strict(),
+          expected: z
+            .object({
+              kind: z.enum([
+                "no-filter",
+                "permit",
+                "deny",
+                "defer",
+                "fail-open-permit",
+                "fail-closed-deny",
+              ]),
+              reason: z.string().nullable(),
+              decide_calls: z.number().int().nonnegative(),
+              remaining_transport_budget_ns: decimal.optional(),
+            })
+            .strict(),
         })
         .strict(),
     ),
@@ -136,6 +195,89 @@ describe("shared Probe SDK conformance vectors", () => {
         ),
         `${vector.id} decode`,
       ).toBe(value);
+    }
+  });
+
+  it("runs deterministic enforcement gate scenarios", async () => {
+    const suite = gateSuite.parse(parse("enforcement-gate-v1.json"));
+    uniqueIds(suite.cases);
+    const action = {
+      permit: DecisionAction.PERMIT,
+      deny: DecisionAction.DENY,
+      defer: DecisionAction.DEFER,
+      unspecified: DecisionAction.UNSPECIFIED,
+      transport_error: DecisionAction.UNSPECIFIED,
+    } as const;
+    for (const vector of suite.cases) {
+      const accepted = new Map<string, FailMode>();
+      const filter =
+        vector.filter === null
+          ? undefined
+          : create(EventFilterSchema, {
+              epoch: BigInt(vector.filter.epoch),
+              specifications: vector.filter.specifications.map((fixture) => {
+                accepted.set(
+                  fixture.id,
+                  fixture.accepted_fail_mode === "closed"
+                    ? FailMode.CLOSED
+                    : FailMode.OPEN,
+                );
+                return create(SpecificationFilterSchema, {
+                  specificationId: fixture.id,
+                  failMode:
+                    fixture.fail_mode === "closed"
+                      ? FailMode.CLOSED
+                      : FailMode.OPEN,
+                  eventMatch: create(EventMatchSchema, {
+                    eventKinds: fixture.event_kinds,
+                    deliveryMode:
+                      fixture.delivery_mode === "ask_and_block"
+                        ? DeliveryMode.ASK_AND_BLOCK
+                        : DeliveryMode.SHIP_ASYNC,
+                  }),
+                });
+              }),
+            });
+      const event = create(ProducerEventSchema, {
+        id: "fixture-event",
+        kind: vector.event.kind,
+      });
+      const reads = vector.clock_reads_ns.map(BigInt);
+      let readIndex = 0;
+      const requests: unknown[] = [];
+      const result = await enforcementGate(
+        event,
+        filter,
+        vector.local_deadline_ns === null
+          ? undefined
+          : BigInt(vector.local_deadline_ns),
+        {
+          nowMonotonicNs: () => {
+            const value = reads[readIndex++];
+            if (value === undefined)
+              throw new Error(`${vector.id}: exhausted clock script`);
+            return value;
+          },
+          acceptedFailModeFor: (spec) =>
+            accepted.get(spec.specificationId) ?? FailMode.OPEN,
+          decide: async (request) => {
+            requests.push(request);
+            if (vector.decider.result === "transport_error")
+              throw new Error("fixture-transport-error");
+            return create(DecideResponseSchema, {
+              action: action[vector.decider.result],
+            });
+          },
+        },
+        {
+          sourceHandle: "fixture-source",
+          requestId: "fixture-request",
+          idempotencyKey: "fixture-idempotency",
+        },
+      );
+      expect(result.kind, vector.id).toBe(vector.expected.kind);
+      expect(requests.length, vector.id).toBe(vector.expected.decide_calls);
+      expect(readIndex, vector.id).toBe(reads.length);
     }
   });
 });

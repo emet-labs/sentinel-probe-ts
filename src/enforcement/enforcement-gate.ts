@@ -59,10 +59,12 @@ export interface EnforcementGateOptions {
  * - Builds a DecideRequest with the ProducerEvent + remaining_transport_budget_nanoseconds,
  *   calls decide(), and honors the DecideResponse.action.
  * - On transport error, timeout (budget exhausted), or DEFER: apply the aggregate fail mode (S3).
- * - The clock is read at exactly three sites — the anchor, the pre-call remaining budget, and
- *   the post-DEFER re-check. A throw at any of them applies the aggregate fail mode with the
- *   bare reason `clock-unavailable`. TypeScript's recoverable-fault class is "any thrown
- *   value", so nothing escapes this gate from an unusable clock.
+ * - A *missing* `nowMonotonicNs` callable degrades to the aggregate fail mode with the bare
+ *   reason `clock-unavailable`, matching the nil/None guards in the Go, Python and .NET ports.
+ * - A clock callable that *throws* is left to propagate, matching the other five SDKs. A
+ *   present-but-unusable monotonic clock is a caller bug, not a runtime condition the gate
+ *   degrades around, so it surfaces loudly instead of being laundered into a fail-mode
+ *   outcome that hides it (maintainer ruling on #123).
  */
 export async function enforcementGate(
   event: ProducerEvent,
@@ -95,12 +97,14 @@ export async function enforcementGate(
   if (budgets.some((budget) => budget === undefined || budget === 0n)) {
     return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
   }
-  let anchor: bigint;
-  try {
-    anchor = deps.nowMonotonicNs();
-  } catch {
+  // A missing clock callable is checked once, before the first read, mirroring
+  // `deps.NowMonotonicNs == nil` in Go, `is None` in Python and `== null` in .NET. This is a
+  // runtime guard for untyped JavaScript callers; the interface requires the method. A clock
+  // that is present and throws is deliberately NOT caught — see the doc comment above.
+  if (typeof deps.nowMonotonicNs !== "function") {
     return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
   }
+  const anchor = deps.nowMonotonicNs();
   let effective = budgets.reduce((a, b) => (b! < a! ? b : a))!;
   if (deadlineNs !== undefined) {
     const caller = monotonicDeltaNs(anchor, deadlineNs) ?? 0n;
@@ -109,12 +113,7 @@ export async function enforcementGate(
   const budgetState: BudgetState = { anchorNs: anchor, budgetNs: effective };
 
   // 4. Compute remaining budget
-  let remainingBudget: bigint;
-  try {
-    remainingBudget = budgetRemaining(budgetState, deps.nowMonotonicNs());
-  } catch {
-    return applyFailMode(aggregateFailMode, "clock-unavailable", filterEpoch);
-  }
+  const remainingBudget = budgetRemaining(budgetState, deps.nowMonotonicNs());
   if (remainingBudget === 0n) {
     return applyFailMode(aggregateFailMode, "budget-exhausted", filterEpoch);
   }
@@ -129,9 +128,10 @@ export async function enforcementGate(
     remainingTransportBudgetNanoseconds: remainingBudget,
   });
 
-  // 7. Ask. The try covers ONLY the await: a bug inside handleDecideResponse must not be
-  //    relabelled as a transport error, and its own clock read degrades with its own reason.
-  //    Mirrors Gate.cs:192-213, where the catch wraps the awaited Decide alone.
+  // 7. Ask. The try covers ONLY the await: a fault inside handleDecideResponse — a bug, or
+  //    the post-DEFER clock read — must not be relabelled as a transport error and reported
+  //    under a fail mode as though the ask had failed. Mirrors Gate.cs:192-213, where the
+  //    catch wraps the awaited Decide alone.
   let response: DecideResponse;
   try {
     response = await deps.decide(request);
@@ -167,21 +167,10 @@ function handleDecideResponse(
     case DecisionAction.DEFER:
       // If budget remaining > 0, return defer; otherwise apply aggregate fail mode
       {
-        // Third and last clock-read site. A clock that survived entry and the pre-call read
-        // can still fail here, and an unusable clock is a degradation, not a transport
-        // failure: the reason is the bare `clock-unavailable` literal the other two sites
-        // already emit, not the clock's error message.
-        let now: bigint;
-        try {
-          now = deps.nowMonotonicNs();
-        } catch {
-          return applyFailMode(
-            aggregateFailMode,
-            "clock-unavailable",
-            filterEpoch,
-          );
-        }
-        const remaining = budgetRemaining(budgetState, now);
+        // Third and last clock-read site. A throw here escapes the gate rather than being
+        // caught as a transport error — which is only true because step 7 narrowed its try
+        // to the awaited decide() alone.
+        const remaining = budgetRemaining(budgetState, deps.nowMonotonicNs());
         if (remaining > 0n) {
           return { kind: "defer", filterEpoch };
         }

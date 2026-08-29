@@ -559,13 +559,15 @@ describe("enforcementGate", () => {
     expect(mock.callCount).toBe(0);
   });
 
-  // A clock that fails is read at exactly three sites: the anchor, the pre-call remaining
-  // budget, and the post-DEFER re-check. All three degrade to the aggregate fail mode with
-  // the bare reason "clock-unavailable" — never a throw out of the gate, and never the
-  // clock's own error message. The SDK had no throwing-clock coverage at all before this,
-  // so the behaviour this issue calls the reference had never actually been asserted.
+  // A present-but-throwing monotonic clock propagates out of the gate. It is a caller bug,
+  // not a runtime condition the gate degrades around, so it surfaces loudly rather than being
+  // laundered into a fail-mode outcome (maintainer ruling on #123, reversing an earlier
+  // catch-and-degrade plan). The other five SDKs already behave this way; these tests are the
+  // executable record that TypeScript now does too. A *missing* clock callable is a separate
+  // case that still degrades — covered last.
   //
-  // `failingClockAt(n)` returns a clock that answers the first n-1 reads and throws on the
+  // The clock is read at exactly three sites: the anchor, the pre-call remaining budget, and
+  // the post-DEFER re-check. `failingClockAt(n)` answers the first n-1 reads and throws on the
   // nth, plus the call counter so a test can pin how many reads happened.
   function failingClockAt(failOn: number, value = 0n) {
     const state = { calls: 0 };
@@ -577,13 +579,99 @@ describe("enforcementGate", () => {
     return { clock, state };
   }
 
-  it("clock throws at the anchor read → clock-unavailable, no decide call", async () => {
+  it("clock throw at the anchor read propagates, no decide call", async () => {
     const mock = createMockDecideServer({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const { clock, state } = failingClockAt(1);
     const deps = makeDeps(mock, 0n);
     deps.nowMonotonicNs = clock;
+    await expect(
+      enforcementGate(
+        makeEvent("transfer.initiated"),
+        makeFilter(epoch, [askBlockSpec]),
+        10_000n,
+        deps,
+        opts,
+      ),
+    ).rejects.toThrow("clock hardware fault");
+    expect(state.calls).toBe(1);
+    expect(mock.callCount).toBe(0);
+  });
+
+  it("clock throw at the pre-call remaining-budget read propagates, no decide call", async () => {
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.PERMIT),
+    });
+    const { clock, state } = failingClockAt(2);
+    const deps = makeDeps(mock, 0n);
+    deps.nowMonotonicNs = clock;
+    await expect(
+      enforcementGate(
+        makeEvent("transfer.initiated"),
+        makeFilter(epoch, [askBlockSpec]),
+        10_000n,
+        deps,
+        opts,
+      ),
+    ).rejects.toThrow("clock hardware fault");
+    expect(state.calls).toBe(2);
+    expect(mock.callCount).toBe(0);
+  });
+
+  it("clock throw at the post-DEFER re-check propagates rather than being relabelled a transport error", async () => {
+    // This is the regression test for the narrowed try in step 7. While the try still wrapped
+    // handleDecideResponse, this throw came back as fail-open-permit with the clock's own
+    // message as the transport reason — a non-transport fault reported as a failed ask.
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.DEFER),
+    });
+    const { clock, state } = failingClockAt(3);
+    const deps = makeDeps(mock, 0n);
+    deps.nowMonotonicNs = clock;
+    await expect(
+      enforcementGate(
+        makeEvent("transfer.initiated"),
+        makeFilter(epoch, [askBlockSpec]),
+        10_000n,
+        deps,
+        opts,
+      ),
+    ).rejects.toThrow("clock hardware fault");
+    expect(state.calls).toBe(3);
+    expect(mock.callCount).toBe(1);
+  });
+
+  it("a contracted fail-closed Specification does not swallow a clock throw", async () => {
+    // The rejected catch-and-degrade plan argued an escaping throw bypasses the partner's
+    // declared fail mode. It does, deliberately: the fail mode covers a failed ask, not a
+    // broken host clock, and a silent deny would hide the caller's bug.
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.DEFER),
+    });
+    const { clock } = failingClockAt(3);
+    const deps = makeDeps(mock, 0n, () => FailMode.CLOSED);
+    deps.nowMonotonicNs = clock;
+    await expect(
+      enforcementGate(
+        makeEvent("transfer.initiated"),
+        makeFilter(epoch, [closedAskBlockSpec]),
+        10_000n,
+        deps,
+        opts,
+      ),
+    ).rejects.toThrow("clock hardware fault");
+    expect(mock.callCount).toBe(1);
+  });
+
+  it("a missing clock callable still degrades to clock-unavailable", async () => {
+    // The other half of the ruling: only the *throwing* clock changed. An absent callable is
+    // still the documented degradation, as it is in Go, Python and .NET.
+    const mock = createMockDecideServer({
+      response: makeResponse(DecisionAction.PERMIT),
+    });
+    const deps = makeDeps(mock, 0n);
+    Reflect.deleteProperty(deps, "nowMonotonicNs");
     const result = await enforcementGate(
       makeEvent("transfer.initiated"),
       makeFilter(epoch, [askBlockSpec]),
@@ -596,101 +684,12 @@ describe("enforcementGate", () => {
       expect(result.reason).toBe("clock-unavailable");
     }
     expect(result.filterEpoch).toBe(epoch);
-    expect(state.calls).toBe(1);
     expect(mock.callCount).toBe(0);
   });
 
-  it("clock throws at the anchor read, fail-closed contracted → clock-unavailable deny", async () => {
-    const mock = createMockDecideServer({
-      response: makeResponse(DecisionAction.PERMIT),
-    });
-    const { clock } = failingClockAt(1);
-    const deps = makeDeps(mock, 0n, () => FailMode.CLOSED);
-    deps.nowMonotonicNs = clock;
-    const result = await enforcementGate(
-      makeEvent("transfer.initiated"),
-      makeFilter(epoch, [closedAskBlockSpec]),
-      10_000n,
-      deps,
-      opts,
-    );
-    expect(result.kind).toBe("fail-closed-deny");
-    if (result.kind === "fail-closed-deny") {
-      expect(result.reason).toBe("clock-unavailable");
-    }
-    expect(mock.callCount).toBe(0);
-  });
-
-  it("clock throws at the pre-call remaining-budget read → clock-unavailable, no decide call", async () => {
-    const mock = createMockDecideServer({
-      response: makeResponse(DecisionAction.PERMIT),
-    });
-    const { clock, state } = failingClockAt(2);
-    const deps = makeDeps(mock, 0n);
-    deps.nowMonotonicNs = clock;
-    const result = await enforcementGate(
-      makeEvent("transfer.initiated"),
-      makeFilter(epoch, [askBlockSpec]),
-      10_000n,
-      deps,
-      opts,
-    );
-    expect(result.kind).toBe("fail-open-permit");
-    if (result.kind === "fail-open-permit") {
-      expect(result.reason).toBe("clock-unavailable");
-    }
-    expect(state.calls).toBe(2);
-    expect(mock.callCount).toBe(0);
-  });
-
-  it("clock throws at the post-DEFER re-check → clock-unavailable, one decide call", async () => {
-    const mock = createMockDecideServer({
-      response: makeResponse(DecisionAction.DEFER),
-    });
-    const { clock, state } = failingClockAt(3);
-    const deps = makeDeps(mock, 0n);
-    deps.nowMonotonicNs = clock;
-    const result = await enforcementGate(
-      makeEvent("transfer.initiated"),
-      makeFilter(epoch, [askBlockSpec]),
-      10_000n,
-      deps,
-      opts,
-    );
-    expect(result.kind).toBe("fail-open-permit");
-    // Before the handleDecideResponse hoist this read "clock hardware fault": the over-broad
-    // catch around the whole response handler relabelled it as a transport error.
-    if (result.kind === "fail-open-permit") {
-      expect(result.reason).toBe("clock-unavailable");
-    }
-    expect(state.calls).toBe(3);
-    expect(mock.callCount).toBe(1);
-  });
-
-  it("clock throws at the post-DEFER re-check, fail-closed contracted → clock-unavailable deny", async () => {
-    const mock = createMockDecideServer({
-      response: makeResponse(DecisionAction.DEFER),
-    });
-    const { clock } = failingClockAt(3);
-    const deps = makeDeps(mock, 0n, () => FailMode.CLOSED);
-    deps.nowMonotonicNs = clock;
-    const result = await enforcementGate(
-      makeEvent("transfer.initiated"),
-      makeFilter(epoch, [closedAskBlockSpec]),
-      10_000n,
-      deps,
-      opts,
-    );
-    expect(result.kind).toBe("fail-closed-deny");
-    if (result.kind === "fail-closed-deny") {
-      expect(result.reason).toBe("clock-unavailable");
-    }
-    expect(mock.callCount).toBe(1);
-  });
-
-  it("a transport throw still reports the transport error, not clock-unavailable", async () => {
-    // Guards the hoist from the other side: narrowing the try to the await alone must not
-    // change how a genuine transport failure is labelled.
+  it("a transport throw still reports the transport error", async () => {
+    // Guards the narrowed try from the other side: covering the await alone must not change
+    // how a genuine transport failure is labelled.
     const mock = createMockDecideServer({
       throw: new Error("connection refused"),
     });

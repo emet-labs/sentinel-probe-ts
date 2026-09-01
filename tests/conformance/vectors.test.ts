@@ -156,14 +156,17 @@ function malformedCategory(path: string): string | undefined {
     const cases = z
       .array(
         z
-          .object({ id: z.string(), value: z.string(), high: z.string(), low: z.string() })
+          .object({
+            id: z.string(),
+            value: z.string(),
+            high: z.string(),
+            low: z.string(),
+          })
           .passthrough(),
       )
       .safeParse(value.cases);
     if (!cases.success) return undefined;
-    if (
-      new Set(cases.data.map(({ id }) => id)).size !== cases.data.length
-    )
+    if (new Set(cases.data.map(({ id }) => id)).size !== cases.data.length)
       return "duplicate-id";
     if (
       cases.data.some((item) =>
@@ -208,7 +211,9 @@ describe("shared Probe SDK conformance vectors", () => {
     const manifest = z
       .object({
         format_version: z.literal("1.0.0"),
-        suites: z.array(z.object({ kind: z.string(), path: z.string() }).strict()),
+        suites: z.array(
+          z.object({ kind: z.string(), path: z.string() }).strict(),
+        ),
         malformed: z.array(
           z
             .object({ path: z.string(), rejection_category: z.string() })

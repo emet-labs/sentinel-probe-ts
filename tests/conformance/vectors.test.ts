@@ -139,7 +139,7 @@ function malformedCategory(path: string): string | undefined {
   const raw = readFileSync(`${root}${path}`, "utf8");
   if (path.includes("duplicate-key") && raw.match(/"kind"\s*:/g)?.length !== 1)
     return "duplicate-key";
-  const value = JSON.parse(raw) as Record<string, unknown>;
+  const value: Record<string, unknown> = JSON.parse(raw);
   if (value.format_version !== "1.0.0") return "version";
   if (!Object.hasOwn(value, "cases")) return "missing-field";
   if (
@@ -153,16 +153,20 @@ function malformedCategory(path: string): string | undefined {
   )
     return "unknown-token";
   if (value.kind === "int128") {
-    const cases = value.cases as {
-      id: string;
-      value: string;
-      high: string;
-      low: string;
-    }[];
-    if (new Set(cases.map(({ id }) => id)).size !== cases.length)
+    const cases = z
+      .array(
+        z
+          .object({ id: z.string(), value: z.string(), high: z.string(), low: z.string() })
+          .passthrough(),
+      )
+      .safeParse(value.cases);
+    if (!cases.success) return undefined;
+    if (
+      new Set(cases.data.map(({ id }) => id)).size !== cases.data.length
+    )
       return "duplicate-id";
     if (
-      cases.some((item) =>
+      cases.data.some((item) =>
         [item.value, item.high, item.low].some(
           (word) => !/^(0|-?[1-9][0-9]*)$/.test(word),
         ),
@@ -170,7 +174,7 @@ function malformedCategory(path: string): string | undefined {
     )
       return "integer-lexeme";
     if (
-      cases.some(
+      cases.data.some(
         (item) =>
           BigInt(item.value) < -(2n ** 127n) ||
           BigInt(item.value) >= 2n ** 127n,
@@ -201,9 +205,18 @@ describe("shared Probe SDK conformance vectors", () => {
   });
 
   it("rejects the shared malformed corpus by category", () => {
-    const manifest = parse("manifest-v1.json") as {
-      malformed: { path: string; rejection_category: string }[];
-    };
+    const manifest = z
+      .object({
+        format_version: z.literal("1.0.0"),
+        suites: z.array(z.object({ kind: z.string(), path: z.string() }).strict()),
+        malformed: z.array(
+          z
+            .object({ path: z.string(), rejection_category: z.string() })
+            .strict(),
+        ),
+      })
+      .strict()
+      .parse(parse("manifest-v1.json"));
     for (const fixture of manifest.malformed) {
       expect(malformedCategory(fixture.path), fixture.path).toBe(
         fixture.rejection_category,

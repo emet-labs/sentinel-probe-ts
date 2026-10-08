@@ -16,12 +16,12 @@
   },
   "scripts": {
     "prebuild": "test -f ../../.generated/typescript/sentinel/model/v1/common_pb.ts || (cd ../.. && buf generate --template sdk/typescript/buf.gen.typescript.yaml)",
-    "build": "npm run prebuild && tsc -b tsconfig.build.json",
+    "build": "bun run prebuild && tsc -b tsconfig.build.json",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "npm run prebuild && vitest run",
-    "typecheck": "npm run prebuild && tsc -b tsconfig.build.json --noEmit"
+    "test": "bun run prebuild && vitest run",
+    "typecheck": "bun run prebuild && tsc -b tsconfig.build.json --noEmit"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.13.0",

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { create } from "@bufbuild/protobuf";
+import { create, fromBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
@@ -12,10 +13,23 @@ import {
   EvaluationMode,
   FailMode,
   Int128Schema,
+  ProducerCompletenessSignalSchema,
   ProducerEventSchema,
   Readiness,
+  SourceActivityState,
   SpecificationFilterSchema,
+  VerdictOutcome,
+  VerdictSchema,
 } from "../../src/generated";
+import {
+  ProbeSpanExportError,
+  producerEventFromProbeSpan,
+} from "../../src/emission/span-to-event";
+import {
+  COMPLETENESS_PAYLOAD_TYPE,
+  decodeProbeLogExport,
+} from "../../src/otlp/log-codec";
+import { makeSpan } from "../otlp/span-stub";
 import { specSelects } from "../../src/filter/apply-filter";
 import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { bigintToInt128, int128ToBigint } from "../../src/util/int128";
@@ -188,11 +202,149 @@ function malformedCategory(path: string): string | undefined {
   return undefined;
 }
 
+const uint = z.string().regex(/^(0|[1-9][0-9]*)$/);
+const otlpEvent = z
+  .object({
+    id: z.string().min(1),
+    kind: z.string().min(1),
+    sequence_epoch: uint,
+    sequence_number: uint,
+    predecessors: z.array(z.string().min(1)),
+  })
+  .strict();
+const otlpSuite = z
+  .object({
+    format_version: z.literal("1.1.0"),
+    kind: z.literal("otlp_signal"),
+    cases: z.array(
+      z
+        .object({
+          id: z.string().min(1),
+          signal: z.enum([
+            "trace",
+            "completeness",
+            "verdict",
+            "event_filter",
+            "decide_response",
+          ]),
+          path: z.string().min(1),
+          reject: z.literal(true).optional(),
+          events: z.array(otlpEvent).optional(),
+          completeness: z
+            .object({
+              source_handle: z.string(),
+              sequence_epoch: uint,
+              last_emitted: uint,
+              complete_through: uint,
+              acknowledged_filter_epoch: uint,
+              clock_domain_id: z.string(),
+              occurrence_ns: uint,
+              uncertainty_nanoseconds: uint,
+              activity: z.enum(["active", "idle"]),
+            })
+            .strict()
+            .optional(),
+          verdict: z
+            .object({
+              id: z.string(),
+              outcome: z.enum(["satisfy", "violate", "inconclusive"]),
+            })
+            .strict()
+            .optional(),
+          event_filter: z
+            .object({
+              epoch: uint,
+              specification_ids: z.array(z.string()),
+            })
+            .strict()
+            .optional(),
+          decide_response: z
+            .object({
+              request_id: z.string(),
+              action: z.enum(["permit", "deny", "defer"]),
+              specifications: z.array(
+                z
+                  .object({
+                    id: z.string(),
+                    action: z.enum(["permit", "deny", "defer"]),
+                  })
+                  .strict(),
+              ),
+            })
+            .strict()
+            .optional(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+const activities = {
+  active: SourceActivityState.ACTIVE,
+  idle: SourceActivityState.INTENTIONALLY_IDLE,
+} as const;
+const outcomes = {
+  satisfy: VerdictOutcome.SATISFY,
+  violate: VerdictOutcome.VIOLATE,
+  inconclusive: VerdictOutcome.INCONCLUSIVE,
+} as const;
+const actions = {
+  permit: DecisionAction.PERMIT,
+  deny: DecisionAction.DENY,
+  defer: DecisionAction.DEFER,
+} as const;
+
+function otlpBytes(relative: string): Uint8Array {
+  const path = resolve(root, relative);
+  if (!path.includes(`${sep}testdata${sep}otlp${sep}`)) {
+    throw new Error(`otlp path escapes the golden directory: ${relative}`);
+  }
+  return readFileSync(path);
+}
+
+function traceEvents(bytes: Uint8Array) {
+  return readSpans(bytes).map((span) =>
+    producerEventFromProbeSpan(
+      makeSpan({
+        name: span.name,
+        attributes: span.attributes,
+        startTime: [
+          Number(span.start / 1_000_000_000n),
+          Number(span.start % 1_000_000_000n),
+        ],
+        parentSpanContext: span.parentSpanId.some((byte) => byte !== 0)
+          ? {
+              traceId: hex(span.traceId),
+              spanId: hex(span.parentSpanId),
+              traceFlags: 1,
+            }
+          : undefined,
+      }),
+    ),
+  );
+}
+
+function oneLog(bytes: Uint8Array) {
+  const records = decodeProbeLogExport(bytes);
+  expect(records).toHaveLength(1);
+  const record = records[0];
+  if (record === undefined || record.body.kind !== "bytes") {
+    throw new Error("log golden body is not protobuf bytes");
+  }
+  return { record, body: record.body.value };
+}
+
+function logAttribute(
+  record: { attributes: { key: string; value: string }[] },
+  key: string,
+): string | undefined {
+  return record.attributes.find((attribute) => attribute.key === key)?.value;
+}
+
 describe("shared Probe SDK conformance vectors", () => {
   it("fails closed when the manifest suite registry changes", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.0.0"),
+        format_version: z.literal("1.1.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),
@@ -204,13 +356,14 @@ describe("shared Probe SDK conformance vectors", () => {
       { kind: "spec_match", path: "spec-match-v1.json" },
       { kind: "int128", path: "int128-v1.json" },
       { kind: "enforcement_gate", path: "enforcement-gate-v1.json" },
+      { kind: "otlp_signal", path: "otlp-signal-v1.json" },
     ]);
   });
 
   it("rejects the shared malformed corpus by category", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.0.0"),
+        format_version: z.literal("1.1.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),
@@ -363,4 +516,307 @@ describe("shared Probe SDK conformance vectors", () => {
       expect(readIndex, vector.id).toBe(reads.length);
     }
   });
+
+  it("decodes otlp_signal goldens into Events and return messages", () => {
+    const suite = otlpSuite.parse(parse("otlp-signal-v1.json"));
+    uniqueIds(suite.cases);
+    for (const vector of suite.cases) {
+      const bytes = otlpBytes(vector.path);
+      if (vector.signal === "trace") {
+        if (vector.reject === true) {
+          expect(() => traceEvents(bytes), vector.id).toThrow(
+            ProbeSpanExportError,
+          );
+          continue;
+        }
+        const events = traceEvents(bytes);
+        expect(events, vector.id).toHaveLength(vector.events?.length ?? 0);
+        events.forEach((event, index) => {
+          const want = vector.events?.[index];
+          if (want === undefined) throw new Error(vector.id);
+          expect(event.id, vector.id).toBe(want.id);
+          expect(event.kind, vector.id).toBe(want.kind);
+          expect(event.sequence?.epoch, vector.id).toBe(
+            BigInt(want.sequence_epoch),
+          );
+          expect(event.sequence?.sequence, vector.id).toBe(
+            BigInt(want.sequence_number),
+          );
+          expect(event.causalPredecessorIds, vector.id).toEqual(
+            want.predecessors,
+          );
+        });
+        continue;
+      }
+      const decoded = oneLog(bytes);
+      if (vector.signal === "completeness") {
+        const want = vector.completeness;
+        if (want === undefined) throw new Error(vector.id);
+        expect(decoded.record.payloadType, vector.id).toBe(
+          COMPLETENESS_PAYLOAD_TYPE,
+        );
+        expect(
+          logAttribute(decoded.record, "sentinel.source_handle"),
+          vector.id,
+        ).toBe(want.source_handle);
+        const signal = fromBinary(
+          ProducerCompletenessSignalSchema,
+          decoded.body,
+        );
+        const when = signal.producerReportedAt;
+        expect(signal.sequenceEpoch, vector.id).toBe(
+          BigInt(want.sequence_epoch),
+        );
+        expect(signal.lastEmitted, vector.id).toBe(BigInt(want.last_emitted));
+        expect(signal.completeThrough, vector.id).toBe(
+          BigInt(want.complete_through),
+        );
+        expect(signal.acknowledgedFilterEpoch, vector.id).toBe(
+          BigInt(want.acknowledged_filter_epoch),
+        );
+        expect(when?.clockDomainId, vector.id).toBe(want.clock_domain_id);
+        expect(
+          when === undefined ? undefined : int128ToBigint(when.nanoseconds),
+          vector.id,
+        ).toBe(BigInt(want.occurrence_ns));
+        expect(when?.uncertaintyNanoseconds ?? 0n, vector.id).toBe(
+          BigInt(want.uncertainty_nanoseconds),
+        );
+        expect(signal.activity, vector.id).toBe(activities[want.activity]);
+        continue;
+      }
+      if (vector.signal === "verdict") {
+        const want = vector.verdict;
+        if (want === undefined) throw new Error(vector.id);
+        const verdict = fromBinary(VerdictSchema, decoded.body);
+        expect(decoded.record.payloadType, vector.id).toBe(
+          "sentinel.model.v1.Verdict",
+        );
+        expect(verdict.id, vector.id).toBe(want.id);
+        expect(verdict.outcome, vector.id).toBe(outcomes[want.outcome]);
+        continue;
+      }
+      if (vector.signal === "event_filter") {
+        const want = vector.event_filter;
+        if (want === undefined) throw new Error(vector.id);
+        const filter = fromBinary(EventFilterSchema, decoded.body);
+        expect(decoded.record.payloadType, vector.id).toBe(
+          "sentinel.model.v1.EventFilter",
+        );
+        expect(filter.epoch, vector.id).toBe(BigInt(want.epoch));
+        expect(
+          filter.specifications.map((spec) => spec.specificationId),
+          vector.id,
+        ).toEqual(want.specification_ids);
+        continue;
+      }
+      const want = vector.decide_response;
+      if (want === undefined) throw new Error(vector.id);
+      const decision = fromBinary(DecideResponseSchema, decoded.body);
+      expect(decoded.record.payloadType, vector.id).toBe(
+        "sentinel.probe.v1.DecideResponse",
+      );
+      expect(
+        logAttribute(decoded.record, "sentinel.request_id"),
+        vector.id,
+      ).toBe(want.request_id);
+      expect(decision.requestId, vector.id).toBe(want.request_id);
+      expect(decision.action, vector.id).toBe(actions[want.action]);
+      expect(
+        decision.specifications.map((spec) => ({
+          id: spec.specificationId,
+          action: spec.action,
+        })),
+        vector.id,
+      ).toEqual(
+        want.specifications.map((spec) => ({
+          id: spec.id,
+          action: actions[spec.action],
+        })),
+      );
+    }
+  });
 });
+
+interface WireSpan {
+  name: string;
+  start: bigint;
+  parentSpanId: Uint8Array;
+  traceId: Uint8Array;
+  attributes: Record<string, string | number>;
+}
+
+function readSpans(bytes: Uint8Array): WireSpan[] {
+  const spans: WireSpan[] = [];
+  for (const resource of lengthDelimited(bytes, 1)) {
+    for (const scope of lengthDelimited(resource, 2)) {
+      for (const span of lengthDelimited(scope, 2)) {
+        spans.push(readSpan(span));
+      }
+    }
+  }
+  return spans;
+}
+
+function readSpan(bytes: Uint8Array): WireSpan {
+  const reader = new Buf(bytes);
+  let name = "";
+  let start = 0n;
+  let parentSpanId = new Uint8Array();
+  let traceId = new Uint8Array();
+  const attributes: Record<string, string | number> = {};
+  while (!reader.eof()) {
+    const { field, wire } = reader.tag();
+    if (field === 1 && wire === 2) traceId = reader.chunk();
+    else if (field === 4 && wire === 2) parentSpanId = reader.chunk();
+    else if (field === 5 && wire === 2) name = utf8(reader.chunk());
+    else if (field === 7 && wire === 1) start = reader.fixed64();
+    else if (field === 9 && wire === 2) {
+      const attribute = readAttribute(reader.chunk());
+      if (attribute !== undefined) attributes[attribute.key] = attribute.value;
+    } else reader.skip(wire);
+  }
+  return { name, start, parentSpanId, traceId, attributes };
+}
+
+function readAttribute(
+  bytes: Uint8Array,
+): { key: string; value: string | number } | undefined {
+  const reader = new Buf(bytes);
+  let key = "";
+  let value: string | number | undefined;
+  while (!reader.eof()) {
+    const { field, wire } = reader.tag();
+    if (field === 1 && wire === 2) key = utf8(reader.chunk());
+    else if (field === 2 && wire === 2) value = readAny(reader.chunk());
+    else reader.skip(wire);
+  }
+  if (key === "" || value === undefined) return undefined;
+  return { key, value };
+}
+
+function readAny(bytes: Uint8Array): string | number | undefined {
+  const reader = new Buf(bytes);
+  let value: string | number | undefined;
+  while (!reader.eof()) {
+    const { field, wire } = reader.tag();
+    if (field === 1 && wire === 2) value = utf8(reader.chunk());
+    else if (field === 3 && wire === 0) {
+      const number = reader.varint();
+      if (number > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error("int attribute is not a safe integer");
+      }
+      value = Number(number);
+    } else reader.skip(wire);
+  }
+  return value;
+}
+
+function lengthDelimited(bytes: Uint8Array, field: number): Uint8Array[] {
+  const reader = new Buf(bytes);
+  const found: Uint8Array[] = [];
+  while (!reader.eof()) {
+    const tag = reader.tag();
+    if (tag.field === field && tag.wire === 2) found.push(reader.chunk());
+    else reader.skip(tag.wire);
+  }
+  return found;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+function utf8(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+class Buf {
+  private pos = 0;
+
+  constructor(private readonly buf: Uint8Array) {}
+
+  eof(): boolean {
+    return this.pos >= this.buf.length;
+  }
+
+  tag(): { field: number; wire: number } {
+    const value = this.varint();
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("protobuf tag does not fit a field number");
+    }
+    const tag = Number(value);
+    return { field: tag >>> 3, wire: tag & 7 };
+  }
+
+  varint(): bigint {
+    let result = 0n;
+    let shift = 0n;
+    for (;;) {
+      const byte = this.byte();
+      result |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return result;
+      shift += 7n;
+      if (shift > 70n) throw new Error("protobuf varint is too long");
+    }
+  }
+
+  chunk(): Uint8Array {
+    const length = this.length();
+    const end = this.pos + length;
+    const slice = this.buf.subarray(this.pos, end);
+    this.pos = end;
+    return slice;
+  }
+
+  fixed64(): bigint {
+    let value = 0n;
+    for (let index = 0; index < 8; index += 1) {
+      value |= BigInt(this.byte()) << BigInt(8 * index);
+    }
+    return value;
+  }
+
+  skip(wire: number): void {
+    if (wire === 0) {
+      this.varint();
+      return;
+    }
+    if (wire === 1) {
+      this.advance(8);
+      return;
+    }
+    if (wire === 2) {
+      this.advance(this.length());
+      return;
+    }
+    if (wire === 5) {
+      this.advance(4);
+      return;
+    }
+    throw new Error(`unsupported protobuf wire type ${String(wire)}`);
+  }
+
+  private length(): number {
+    const value = this.varint();
+    if (value > BigInt(this.buf.length - this.pos)) {
+      throw new Error("protobuf length exceeds the buffer");
+    }
+    return Number(value);
+  }
+
+  private byte(): number {
+    const value = this.buf[this.pos];
+    if (value === undefined) throw new Error("truncated protobuf");
+    this.pos += 1;
+    return value;
+  }
+
+  private advance(count: number): void {
+    if (this.pos + count > this.buf.length)
+      throw new Error("truncated protobuf");
+    this.pos += count;
+  }
+}

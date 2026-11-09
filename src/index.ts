@@ -8,10 +8,12 @@
 //   - enforces ASK_AND_BLOCK specs via the decision endpoint (ADR-0023 bounded fragment)
 //   - reads source-tier from deployment config (ADR-0022, never hard-coded)
 //
-// The live SagaShop integration test is blocked on #22 (enforcement decision seam) and #23
-// (production OTLP Adapter). #10 closed by delivering a pure library evaluator, not a running
-// Sentinel server, so it is no longer the blocker: no SentinelDecisionService is served anywhere
-// in this repo. The SDK itself + unit tests against the proto contract are buildable now.
+// The reference live path is OTLP/HTTP protobuf (#398). Ended spans are exported to
+// Sentinel, and Verdicts return as OTLP logs to the Probe log receiver. ADR-0002's
+// limit on OpenTelemetry talking back is excepted for this Probe wire only.
+// `createSentinelTransport` remains compiled for the Connect client; the OTLP path
+// does not call SentinelDecisionService/Decide. Filter push and DecideResponse
+// return are later issues.
 
 // Client
 export { ProbeClient, type ProbeClientConfig } from "./client/probe-client";
@@ -25,12 +27,30 @@ export {
 export { applyFilter } from "./filter/apply-filter";
 
 // Emission
-export { spanToEvent, type SpanContext } from "./emission/span-to-event";
+export {
+  spanToEvent,
+  probeSpanAttributes,
+  assertExportableProbeSpan,
+  producerEventFromProbeSpan,
+  ProbeSpanExportError,
+  SpanIdPredecessorError,
+  type SpanContext,
+  type ProbeSpanFields,
+} from "./emission/span-to-event";
 export {
   createProbeTracer,
   type EmissionOptions,
+  type ProbeOtlpExport,
   type ProbeTracer,
 } from "./emission/otel-bridge";
+
+// OTLP log receiver (Verdicts back to this process)
+export {
+  startVerdictLogReceiver,
+  VERDICT_PAYLOAD_TYPE,
+  type VerdictLogReceiver,
+  type VerdictLogReceiverOptions,
+} from "./otlp/log-receiver";
 
 // Enforcement
 export {
@@ -62,6 +82,7 @@ export type {
   DecideRequest,
   DecideResponse,
   SpecificationDecision,
+  Verdict,
 } from "./generated";
 export {
   SourceTier,
@@ -70,4 +91,5 @@ export {
   DecisionAction,
   UnresolvedReason,
   Sensitivity,
+  VerdictOutcome,
 } from "./generated";

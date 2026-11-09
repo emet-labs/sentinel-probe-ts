@@ -9,11 +9,14 @@ export type {
   OccurrenceTime,
   SequenceCoordinate,
   SourceIdentity,
-  SourceCapability,
+  ProducerCompletenessSignal,
 } from "@sentinel-proto-gen/sentinel/model/v1/common_pb";
 export {
   SourceTier,
   Sensitivity,
+  SourceCapability,
+  SourceActivityState,
+  ProducerCompletenessSignalSchema,
 } from "@sentinel-proto-gen/sentinel/model/v1/common_pb";
 export {
   Int128Schema,
@@ -74,3 +77,10 @@ export {
   SpecificationDecisionSchema,
   SentinelDecisionService,
 } from "@sentinel-proto-gen/sentinel/probe/v1/decision_pb";
+
+// --- verdict_pb ---
+export type { Verdict } from "@sentinel-proto-gen/sentinel/model/v1/verdict_pb";
+export {
+  VerdictOutcome,
+  VerdictSchema,
+} from "@sentinel-proto-gen/sentinel/model/v1/verdict_pb";

@@ -3,6 +3,10 @@ import type { EventFilter } from "../generated";
 /**
  * Holds the current EventFilter for the Probe's source and tracks the acknowledged epoch.
  *
+ * The OTLP log receiver replaces the held reference when a
+ * `sentinel.model.v1.EventFilter` log arrives. The SDK does not fetch
+ * `GET /v1/filters/current`; that route stays a dashboard read.
+ *
  * Reference-swap semantics (S2): `set` replaces the held reference atomically; `get` returns
  * that stable reference. The store never mutates a held EventFilter in place, so a caller
  * that snapshots the filter once for an emit+enforce flow holds a consistent object even if

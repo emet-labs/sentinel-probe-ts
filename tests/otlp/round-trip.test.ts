@@ -16,6 +16,7 @@ import {
   probeSpanAttributes,
   type ProbeSpanFields,
 } from "../../src/emission/span-to-event";
+import type { FilterStore } from "../../src/client/filter-store";
 import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
@@ -104,6 +105,7 @@ async function runPair(
     await completeness(periphery.base, "sagashop-payment", 1n);
     await completeness(periphery.base, "sagashop-order", 1n);
     const epoch = await bootstrap(periphery.base);
+    expect(receiver.filterStore().get()?.epoch, logs.join("")).toBe(epoch);
     await exportSpan({
       base: periphery.base,
       sourceHandle: "sagashop-payment",
@@ -113,6 +115,7 @@ async function runPair(
         "sagashop.payment.status": pair.chargeStatus,
         "sagashop.order.id": pair.orderId,
       },
+      filterStore: receiver.filterStore(),
     });
     expect(receiver.verdicts().length, logs.join("")).toBe(before);
     await exportSpan({
@@ -121,6 +124,7 @@ async function runPair(
       name: "sagashop.order.ship.requested",
       fields: contract(pair.shipId, epoch, pair.parentEventId),
       domain: { "sagashop.order.id": pair.orderId },
+      filterStore: receiver.filterStore(),
     });
     return {
       verdicts: receiver.verdicts().slice(before),
@@ -153,10 +157,12 @@ async function exportSpan(opts: {
   name: string;
   fields: ProbeSpanFields;
   domain: Record<string, string>;
+  filterStore: FilterStore;
 }): Promise<void> {
   const probe = createProbeTracer({
     tracerName: opts.sourceHandle,
     otlp: { sentinelBaseUrl: opts.base, sourceHandle: opts.sourceHandle },
+    filterStore: opts.filterStore,
   });
   try {
     const span = probe.tracer.startSpan(opts.name, {

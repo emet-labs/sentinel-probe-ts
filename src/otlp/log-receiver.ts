@@ -6,20 +6,24 @@ import {
 } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { fromBinary } from "@bufbuild/protobuf";
+import { createFilterStore, type FilterStore } from "../client/filter-store";
 import {
   DecisionAction,
   DecideResponseSchema,
+  EventFilterSchema,
   VerdictSchema,
   type DecideRequest,
   type DecideResponse,
+  type EventFilter,
   type Verdict,
 } from "../generated";
 import {
   decodeProbeLogExport,
+  DECIDE_RESPONSE_PAYLOAD_TYPE,
+  EVENT_FILTER_PAYLOAD_TYPE,
   OtlpLogDecodeError,
   REQUEST_ID_ATTRIBUTE,
   VERDICT_PAYLOAD_TYPE,
-  DECIDE_RESPONSE_PAYLOAD_TYPE,
   type DecodedLogRecord,
 } from "./log-codec";
 
@@ -33,6 +37,8 @@ export interface VerdictLogReceiver {
   readonly url: string;
   readonly port: number;
   verdicts(): readonly Verdict[];
+  /** Filter store an Event Filter log replaces. Stable for this receiver's life. */
+  filterStore(): FilterStore;
   /**
    * Gate dependency. Resolves with the DecideResponse whose
    * `sentinel.request_id` equals `request.requestId`. A decode error,
@@ -48,6 +54,11 @@ export interface VerdictLogReceiver {
 export interface VerdictLogReceiverOptions {
   /** TCP port. `0` asks the kernel for an ephemeral loopback port. */
   port?: number;
+  /**
+   * Store replaced by an Event Filter log. When omitted, the receiver creates
+   * one and returns it from `filterStore()`.
+   */
+  filterStore?: FilterStore;
 }
 
 interface Waiter {
@@ -58,16 +69,19 @@ interface Waiter {
 
 /**
  * Serve `POST /v1/logs` on `127.0.0.1`.
- * Verdict logs are retained for observation. DecideResponse logs are retained
- * for the enforcement gate. An unspecified action, a `sentinel.request_id`
- * that does not equal the message, or an Event Filter is refused.
- * `Content-Encoding: identity` and `gzip` are accepted. Anything else is not.
- * This server does not call SentinelDecisionService/Decide.
+ * A Verdict log is retained. A DecideResponse log is retained for the
+ * enforcement gate. An Event Filter log replaces the filter store.
+ * An unspecified action, a `sentinel.request_id` that does not equal the
+ * message, a non-bytes body, or a body that does not decode is HTTP 400.
+ * `Content-Encoding: identity` and `gzip` are accepted. Any other content
+ * encoding is HTTP 415. This server does not call
+ * SentinelDecisionService/Decide.
  */
 export function startVerdictLogReceiver(
   options: VerdictLogReceiverOptions = {},
 ): Promise<VerdictLogReceiver> {
   const verdicts: Verdict[] = [];
+  const filterStore = options.filterStore ?? createFilterStore();
   const decisions = new Map<string, DecideResponse>();
   const decisionErrors = new Map<string, DecisionDecodeError>();
   const waiters = new Map<string, Set<Waiter>>();
@@ -75,6 +89,7 @@ export function startVerdictLogReceiver(
   const server = createServer((request, response) => {
     void handle(request, response, {
       verdicts,
+      filterStore,
       decisions,
       decisionErrors,
       waiters,
@@ -99,6 +114,9 @@ export function startVerdictLogReceiver(
         verdicts() {
           return [...verdicts];
         },
+        filterStore() {
+          return filterStore;
+        },
         decide(request) {
           return decideFromLogs(request, decisions, decisionErrors, waiters);
         },
@@ -113,6 +131,7 @@ export function startVerdictLogReceiver(
 
 interface ReceiverState {
   verdicts: Verdict[];
+  filterStore: FilterStore;
   decisions: Map<string, DecideResponse>;
   decisionErrors: Map<string, DecisionDecodeError>;
   waiters: Map<string, Set<Waiter>>;
@@ -140,6 +159,7 @@ async function handle(
     const raw = await readBody(request);
     const bytes = encoding === "gzip" ? inflate(raw) : raw;
     const decoded = decodeAccepted(bytes);
+    for (const filter of decoded.filters) state.filterStore.set(filter);
     for (const verdict of decoded.verdicts) state.verdicts.push(verdict);
     for (const decision of decoded.decisions) storeDecision(state, decision);
     writeStatus(response, 200);
@@ -231,6 +251,7 @@ function budgetMillis(budgetNs: bigint): number {
 
 interface AcceptedLogs {
   verdicts: Verdict[];
+  filters: EventFilter[];
   decisions: DecideResponse[];
 }
 
@@ -247,12 +268,14 @@ function decodeAccepted(bytes: Uint8Array): AcceptedLogs {
   if (records.length === 0) {
     throw new ReceiverError(400);
   }
-  const accepted: AcceptedLogs = { verdicts: [], decisions: [] };
+  const accepted: AcceptedLogs = { verdicts: [], filters: [], decisions: [] };
   for (const record of records) {
     if (record.payloadType === VERDICT_PAYLOAD_TYPE) {
       accepted.verdicts.push(decodeVerdict(record));
     } else if (record.payloadType === DECIDE_RESPONSE_PAYLOAD_TYPE) {
       accepted.decisions.push(decodeDecision(record));
+    } else if (record.payloadType === EVENT_FILTER_PAYLOAD_TYPE) {
+      accepted.filters.push(decodeFilter(record));
     } else {
       throw new ReceiverError(400);
     }
@@ -266,6 +289,17 @@ function decodeVerdict(record: DecodedLogRecord): Verdict {
   }
   try {
     return fromBinary(VerdictSchema, record.body.value);
+  } catch {
+    throw new ReceiverError(400);
+  }
+}
+
+function decodeFilter(record: DecodedLogRecord): EventFilter {
+  if (record.body.kind !== "bytes") {
+    throw new ReceiverError(400);
+  }
+  try {
+    return fromBinary(EventFilterSchema, record.body.value);
   } catch {
     throw new ReceiverError(400);
   }

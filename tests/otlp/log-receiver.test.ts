@@ -65,7 +65,7 @@ describe("Verdict log receiver", () => {
     expect(receiver.verdicts()).toHaveLength(3);
   });
 
-  it("stores a DecideResponse without treating it as a Verdict, and rejects an Event Filter", async () => {
+  it("stores a DecideResponse without treating it as a Verdict, and rejects an Event Filter that does not decode", async () => {
     const receiver = await start();
     const response = create(DecideResponseSchema, {
       requestId: "req-1",
@@ -86,17 +86,26 @@ describe("Verdict log receiver", () => {
         body: new Uint8Array([1, 2, 3]),
       }),
     );
-    const filter = await post(
+    const textFilter = await post(
       receiver,
       encodeProbeLogExport({
         payloadType: EVENT_FILTER_PAYLOAD_TYPE,
-        body: new Uint8Array([1, 2, 3]),
+        body: "not protobuf bytes",
+      }),
+    );
+    const truncated = await post(
+      receiver,
+      encodeProbeLogExport({
+        payloadType: EVENT_FILTER_PAYLOAD_TYPE,
+        body: Uint8Array.of(0x08, 0x80),
       }),
     );
     expect(decide.status).toBe(200);
     expect(malformed.status).toBe(400);
-    expect(filter.status).toBe(400);
+    expect(textFilter.status).toBe(400);
+    expect(truncated.status).toBe(400);
     expect(receiver.verdicts()).toEqual([]);
+    expect(receiver.filterStore().get()).toBeUndefined();
   });
 
   it("rejects an encoding other than identity or gzip", async () => {

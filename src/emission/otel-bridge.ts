@@ -10,10 +10,13 @@ import {
 import type { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { CompressionAlgorithm } from "@opentelemetry/otlp-exporter-base";
+import type { FilterStore } from "../client/filter-store";
 import type { ProducerEvent } from "../generated";
+import { applyFilter } from "../filter/apply-filter";
 import {
   assertExportableProbeSpan,
   ProbeSpanExportError,
+  producerEventFromProbeSpan,
   spanToEvent,
   type SpanContext,
 } from "./span-to-event";
@@ -32,6 +35,12 @@ export interface EmissionOptions {
   otlp?: ProbeOtlpExport;
   /** Caller's processors. They run before the OTLP exporter. */
   spanProcessors?: SpanProcessor[];
+  /**
+   * Event Filter the OTLP log receiver replaces. When the store holds a
+   * filter, `applyFilter` runs before the next export. A dropped Event is
+   * not exported. An empty store exports the span.
+   */
+  filterStore?: FilterStore;
 }
 
 export interface ProbeOtlpExport {
@@ -59,7 +68,9 @@ export function createProbeTracer(opts: EmissionOptions): ProbeTracer {
   const refusals: ProbeSpanExportError[] = [];
   const spanProcessors = [...(opts.spanProcessors ?? [])];
   if (opts.otlp !== undefined) {
-    spanProcessors.push(new ProbeOtlpSpanProcessor(opts.otlp, refusals));
+    spanProcessors.push(
+      new ProbeOtlpSpanProcessor(opts.otlp, refusals, opts.filterStore),
+    );
   }
   const provider = new Provider({ spanProcessors });
   const tracer = provider.getTracer(opts.tracerName);
@@ -88,6 +99,7 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
   constructor(
     otlp: ProbeOtlpExport,
     private readonly refusals: ProbeSpanExportError[],
+    private readonly filterStore: FilterStore | undefined,
   ) {
     const sourceHandle = otlp.sourceHandle.trim();
     if (sourceHandle === "") {
@@ -114,6 +126,9 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
   onEnd(span: ReadableSpan): void {
     try {
       assertExportableProbeSpan(span);
+      if (this.droppedByFilter(span)) {
+        return;
+      }
     } catch (error) {
       if (error instanceof ProbeSpanExportError) {
         this.refusals.push(error);
@@ -122,6 +137,15 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
       throw error;
     }
     this.inner.onEnd(span);
+  }
+
+  /** Relevance projection (ADR-0006). An empty store exports the span. */
+  private droppedByFilter(span: ReadableSpan): boolean {
+    const filter = this.filterStore?.get();
+    if (filter === undefined) {
+      return false;
+    }
+    return applyFilter(producerEventFromProbeSpan(span), filter) === null;
   }
 
   forceFlush(): Promise<void> {

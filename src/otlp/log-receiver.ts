@@ -6,22 +6,42 @@ import {
 } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { fromBinary } from "@bufbuild/protobuf";
-import { VerdictSchema, type Verdict } from "../generated";
+import {
+  DecisionAction,
+  DecideResponseSchema,
+  VerdictSchema,
+  type DecideRequest,
+  type DecideResponse,
+  type Verdict,
+} from "../generated";
 import {
   decodeProbeLogExport,
   OtlpLogDecodeError,
+  REQUEST_ID_ATTRIBUTE,
   VERDICT_PAYLOAD_TYPE,
+  DECIDE_RESPONSE_PAYLOAD_TYPE,
+  type DecodedLogRecord,
 } from "./log-codec";
 
 const LOOPBACK = "127.0.0.1";
 const LOGS_PATH = "/v1/logs";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface VerdictLogReceiver {
   /** `http://127.0.0.1:<port>/v1/logs`, the URL Sentinel should POST to. */
   readonly url: string;
   readonly port: number;
   verdicts(): readonly Verdict[];
+  /**
+   * Gate dependency. Resolves with the DecideResponse whose
+   * `sentinel.request_id` equals `request.requestId`. A decode error,
+   * including an unspecified action, rejects. When no
+   * matching log arrives before `remainingTransportBudgetNanoseconds`, the
+   * promise rejects with `Error("timeout")` and the gate applies its
+   * existing fail mode.
+   */
+  decide(request: DecideRequest): Promise<DecideResponse>;
   close(): Promise<void>;
 }
 
@@ -30,18 +50,35 @@ export interface VerdictLogReceiverOptions {
   port?: number;
 }
 
+interface Waiter {
+  resolve: (response: DecideResponse) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
- * Serve `POST /v1/logs` on `127.0.0.1` and decode Verdict logs.
- * A non-bytes body, a wrong `sentinel.payload.type` (including EventFilter
- * and DecideResponse), or a body that is not a Verdict is refused.
+ * Serve `POST /v1/logs` on `127.0.0.1`.
+ * Verdict logs are retained for observation. DecideResponse logs are retained
+ * for the enforcement gate. An unspecified action, a `sentinel.request_id`
+ * that does not equal the message, or an Event Filter is refused.
  * `Content-Encoding: identity` and `gzip` are accepted. Anything else is not.
+ * This server does not call SentinelDecisionService/Decide.
  */
 export function startVerdictLogReceiver(
   options: VerdictLogReceiverOptions = {},
 ): Promise<VerdictLogReceiver> {
   const verdicts: Verdict[] = [];
+  const decisions = new Map<string, DecideResponse>();
+  const decisionErrors = new Map<string, DecisionDecodeError>();
+  const waiters = new Map<string, Set<Waiter>>();
+
   const server = createServer((request, response) => {
-    void handle(request, response, verdicts);
+    void handle(request, response, {
+      verdicts,
+      decisions,
+      decisionErrors,
+      waiters,
+    });
   });
   const port = options.port ?? 0;
   return new Promise((resolve, reject) => {
@@ -49,11 +86,11 @@ export function startVerdictLogReceiver(
     server.listen(port, LOOPBACK, () => {
       const address = server.address();
       if (address === null || typeof address === "string") {
-        reject(new Error("Verdict log receiver did not bind an IPv4 port"));
+        reject(new Error("log receiver did not bind an IPv4 port"));
         return;
       }
       if (address.address !== LOOPBACK) {
-        reject(new Error(`Verdict log receiver bound ${address.address}`));
+        reject(new Error(`log receiver bound ${address.address}`));
         return;
       }
       resolve({
@@ -62,16 +99,29 @@ export function startVerdictLogReceiver(
         verdicts() {
           return [...verdicts];
         },
-        close: () => closeServer(server),
+        decide(request) {
+          return decideFromLogs(request, decisions, decisionErrors, waiters);
+        },
+        close: () => {
+          failWaiters(waiters, new Error("log receiver closed"));
+          return closeServer(server);
+        },
       });
     });
   });
 }
 
+interface ReceiverState {
+  verdicts: Verdict[];
+  decisions: Map<string, DecideResponse>;
+  decisionErrors: Map<string, DecisionDecodeError>;
+  waiters: Map<string, Set<Waiter>>;
+}
+
 async function handle(
   request: IncomingMessage,
   response: ServerResponse,
-  verdicts: Verdict[],
+  state: ReceiverState,
 ): Promise<void> {
   try {
     if (request.url !== LOGS_PATH) {
@@ -90,15 +140,101 @@ async function handle(
     const raw = await readBody(request);
     const bytes = encoding === "gzip" ? inflate(raw) : raw;
     const decoded = decodeAccepted(bytes);
-    verdicts.push(...decoded);
+    for (const verdict of decoded.verdicts) state.verdicts.push(verdict);
+    for (const decision of decoded.decisions) storeDecision(state, decision);
     writeStatus(response, 200);
   } catch (error) {
+    if (error instanceof DecisionDecodeError && error.requestId.trim() !== "") {
+      rememberDecisionError(state, error);
+    }
     const status = error instanceof ReceiverError ? error.status : 400;
     writeStatus(response, status);
   }
 }
 
-function decodeAccepted(bytes: Uint8Array): Verdict[] {
+function decideFromLogs(
+  request: DecideRequest,
+  decisions: Map<string, DecideResponse>,
+  decisionErrors: Map<string, DecisionDecodeError>,
+  waiters: Map<string, Set<Waiter>>,
+): Promise<DecideResponse> {
+  const failed = decisionErrors.get(request.requestId);
+  if (failed !== undefined) return Promise.reject(failed);
+  const stored = decisions.get(request.requestId);
+  if (stored !== undefined) return Promise.resolve(stored);
+  const millis = budgetMillis(
+    request.remainingTransportBudgetNanoseconds ?? 0n,
+  );
+  if (millis === 0) return Promise.reject(new Error("timeout"));
+  return new Promise((resolve, reject) => {
+    const waiter: Waiter = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const pending = waiters.get(request.requestId);
+        pending?.delete(waiter);
+        if (pending !== undefined && pending.size === 0) {
+          waiters.delete(request.requestId);
+        }
+        reject(new Error("timeout"));
+      }, millis),
+    };
+    const pending = waiters.get(request.requestId) ?? new Set<Waiter>();
+    pending.add(waiter);
+    waiters.set(request.requestId, pending);
+  });
+}
+
+function storeDecision(state: ReceiverState, response: DecideResponse): void {
+  state.decisionErrors.delete(response.requestId);
+  state.decisions.set(response.requestId, response);
+  const pending = state.waiters.get(response.requestId);
+  if (pending === undefined) return;
+  state.waiters.delete(response.requestId);
+  for (const waiter of pending) {
+    clearTimeout(waiter.timer);
+    waiter.resolve(response);
+  }
+}
+
+function rememberDecisionError(
+  state: ReceiverState,
+  error: DecisionDecodeError,
+): void {
+  state.decisionErrors.set(error.requestId, error);
+  const pending = state.waiters.get(error.requestId);
+  if (pending === undefined) return;
+  state.waiters.delete(error.requestId);
+  for (const waiter of pending) {
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+  }
+}
+
+function failWaiters(waiters: Map<string, Set<Waiter>>, error: Error): void {
+  for (const pending of waiters.values()) {
+    for (const waiter of pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+  }
+  waiters.clear();
+}
+
+/** A remaining budget below one millisecond cannot be waited. It has elapsed. */
+function budgetMillis(budgetNs: bigint): number {
+  if (budgetNs < 1_000_000n) return 0;
+  const millis = budgetNs / 1_000_000n;
+  if (millis > BigInt(MAX_TIMEOUT_MS)) return MAX_TIMEOUT_MS;
+  return Number(millis);
+}
+
+interface AcceptedLogs {
+  verdicts: Verdict[];
+  decisions: DecideResponse[];
+}
+
+function decodeAccepted(bytes: Uint8Array): AcceptedLogs {
   let records;
   try {
     records = decodeProbeLogExport(bytes);
@@ -111,21 +247,76 @@ function decodeAccepted(bytes: Uint8Array): Verdict[] {
   if (records.length === 0) {
     throw new ReceiverError(400);
   }
-  const accepted: Verdict[] = [];
+  const accepted: AcceptedLogs = { verdicts: [], decisions: [] };
   for (const record of records) {
-    if (record.payloadType !== VERDICT_PAYLOAD_TYPE) {
-      throw new ReceiverError(400);
-    }
-    if (record.body.kind !== "bytes") {
-      throw new ReceiverError(400);
-    }
-    try {
-      accepted.push(fromBinary(VerdictSchema, record.body.value));
-    } catch {
+    if (record.payloadType === VERDICT_PAYLOAD_TYPE) {
+      accepted.verdicts.push(decodeVerdict(record));
+    } else if (record.payloadType === DECIDE_RESPONSE_PAYLOAD_TYPE) {
+      accepted.decisions.push(decodeDecision(record));
+    } else {
       throw new ReceiverError(400);
     }
   }
   return accepted;
+}
+
+function decodeVerdict(record: DecodedLogRecord): Verdict {
+  if (record.body.kind !== "bytes") {
+    throw new ReceiverError(400);
+  }
+  try {
+    return fromBinary(VerdictSchema, record.body.value);
+  } catch {
+    throw new ReceiverError(400);
+  }
+}
+
+function decodeDecision(record: DecodedLogRecord): DecideResponse {
+  if (record.body.kind !== "bytes") {
+    throw new ReceiverError(400);
+  }
+  const attributeId = record.attributes.find(
+    (attribute) => attribute.key === REQUEST_ID_ATTRIBUTE,
+  )?.value;
+  let response: DecideResponse;
+  try {
+    response = fromBinary(DecideResponseSchema, record.body.value);
+  } catch {
+    throw new ReceiverError(400);
+  }
+  const messageId = response.requestId;
+  if (
+    attributeId === undefined ||
+    attributeId.trim() === "" ||
+    messageId.trim() === "" ||
+    attributeId !== messageId
+  ) {
+    const requestId =
+      attributeId !== undefined && attributeId.trim() !== ""
+        ? attributeId
+        : messageId;
+    throw new DecisionDecodeError(
+      requestId,
+      "sentinel.request_id must equal DecideResponse.request_id",
+    );
+  }
+  if (!specifiedAction(response.action)) {
+    throw new DecisionDecodeError(messageId, "unspecified-action");
+  }
+  for (const specification of response.specifications) {
+    if (!specifiedAction(specification.action)) {
+      throw new DecisionDecodeError(messageId, "unspecified-action");
+    }
+  }
+  return response;
+}
+
+function specifiedAction(action: DecisionAction): boolean {
+  return (
+    action === DecisionAction.PERMIT ||
+    action === DecisionAction.DENY ||
+    action === DecisionAction.DEFER
+  );
 }
 
 function contentEncoding(
@@ -186,9 +377,24 @@ function closeServer(server: Server): Promise<void> {
 }
 
 class ReceiverError extends Error {
-  constructor(readonly status: number) {
-    super(`verdict log receiver refused the request (${String(status)})`);
+  constructor(
+    readonly status: number,
+    message?: string,
+  ) {
+    super(
+      message ?? `probe log receiver refused the request (${String(status)})`,
+    );
     this.name = "ReceiverError";
+  }
+}
+
+class DecisionDecodeError extends ReceiverError {
+  constructor(
+    readonly requestId: string,
+    message: string,
+  ) {
+    super(400, message);
+    this.name = "DecisionDecodeError";
   }
 }
 

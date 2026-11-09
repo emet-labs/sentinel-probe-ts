@@ -1,7 +1,13 @@
 import { createSentinelTransport } from "../../src/client/transport";
 import { describe, it, expect } from "vitest";
 import { create } from "@bufbuild/protobuf";
-import { EventFilterSchema, ProducerEventSchema } from "../../src/generated";
+import {
+  DecisionAction,
+  DecideRequestSchema,
+  DecideResponseSchema,
+  EventFilterSchema,
+  ProducerEventSchema,
+} from "../../src/generated";
 import { ProbeClient } from "../../src/client/probe-client";
 import { createFilterStore } from "../../src/client/filter-store";
 import type { EventFilter } from "../../src/generated";
@@ -191,5 +197,29 @@ describe("ProbeClient", () => {
     );
     expect(client.currentFilter()).toBe(f);
     expect(client.acknowledgedEpoch()).toBe(99n);
+  });
+
+  it("decideFunc returns the installed DecideResponse", async () => {
+    const client = new ProbeClient(
+      {
+        sourceHandle: "gateway.tool-calls",
+        sentinelBaseUrl: "http://sentinel.local:7070",
+      },
+      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
+    );
+    const request = create(DecideRequestSchema, { requestId: "req-1" });
+    await expect(client.decideFunc()(request)).rejects.toThrow(
+      "DecideResponse receiver is not configured",
+    );
+    const response = create(DecideResponseSchema, {
+      requestId: "req-1",
+      action: DecisionAction.DENY,
+    });
+    client.setDecisions({
+      decide: async () => response,
+    });
+    const got = await client.decideFunc()(request);
+    expect(got).toBe(response);
+    expect(got.action).toBe(DecisionAction.DENY);
   });
 });

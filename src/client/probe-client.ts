@@ -1,8 +1,18 @@
 import type { Transport } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
-import type { EventFilter, ProducerEvent, DecideRequest } from "../generated";
+import type {
+  EventFilter,
+  ProducerEvent,
+  DecideRequest,
+  DecideResponse,
+} from "../generated";
 import { DecideRequestSchema } from "../generated";
 import { createFilterStore, type FilterStore } from "./filter-store";
+
+/** OTLP log receiver the gate reads. It does not dial the Decide RPC. */
+export interface DecisionSource {
+  decide(request: DecideRequest): Promise<DecideResponse>;
+}
 
 export interface ProbeClientConfig {
   sourceHandle: string; // the Probe's source_handle, used in DecideRequest.source_handle
@@ -13,6 +23,7 @@ export interface ProbeClientConfig {
 export class ProbeClient {
   private readonly store: FilterStore;
   private readonly config: ProbeClientConfig;
+  private decisions: DecisionSource | undefined;
 
   constructor(config: ProbeClientConfig, transport: Transport) {
     this.config = config;
@@ -64,7 +75,35 @@ export class ProbeClient {
     });
   }
 
-  /** Expose the transport for the enforcement gate to create a Connect client. */
+  /**
+   * Install the OTLP log receiver `decideFunc` reads. Replaces any previous
+   * source. Does not open a connection.
+   */
+  setDecisions(source: DecisionSource): void {
+    this.decisions = source;
+  }
+
+  /**
+   * Gate dependency. Returns the DecideResponse the installed receiver decoded
+   * for `request.requestId`. Does not call SentinelDecisionService/Decide.
+   * `transport.ts` stays available and is not used here.
+   */
+  decideFunc(): (request: DecideRequest) => Promise<DecideResponse> {
+    return (request) => {
+      const source = this.decisions;
+      if (source === undefined) {
+        return Promise.reject(
+          new Error("DecideResponse receiver is not configured"),
+        );
+      }
+      return source.decide(request);
+    };
+  }
+
+  /**
+   * Connect transport. The enforcement gate does not call it. Decisions
+   * arrive on the OTLP log receiver installed with `setDecisions`.
+   */
   getTransport(): Transport {
     return this.transport;
   }

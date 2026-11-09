@@ -3,11 +3,17 @@ import { ProtoReader, ProtoWriter, ProtobufError } from "./protobuf";
 /** `sentinel.payload.type` for a Verdict on the Probe log wire. */
 export const VERDICT_PAYLOAD_TYPE = "sentinel.model.v1.Verdict";
 
-/** `sentinel.payload.type` for an Event Filter. This receiver rejects it. */
+/** `sentinel.payload.type` for an Event Filter. The log receiver rejects it. */
 export const EVENT_FILTER_PAYLOAD_TYPE = "sentinel.model.v1.EventFilter";
 
-/** `sentinel.payload.type` for a DecideResponse. This receiver rejects it. */
+/** `sentinel.payload.type` for a DecideResponse. */
 export const DECIDE_RESPONSE_PAYLOAD_TYPE = "sentinel.probe.v1.DecideResponse";
+
+/**
+ * Log-record attribute present only on a DecideResponse. It equals that
+ * message's `request_id`.
+ */
+export const REQUEST_ID_ATTRIBUTE = "sentinel.request_id";
 
 /** `sentinel.payload.type` for a producer completeness signal sent to Sentinel. */
 export const COMPLETENESS_PAYLOAD_TYPE =

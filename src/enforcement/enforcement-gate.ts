@@ -39,6 +39,14 @@ export type GateOutcome =
   | { kind: "no-filter"; filterEpoch: undefined };
 
 export interface EnforcementGateDeps {
+  /**
+   * Reads the DecideResponse for this request. The reference implementation
+   * waits on an OTLP log (`sentinel.payload.type` =
+   * `sentinel.probe.v1.DecideResponse`, `sentinel.request_id` equal to
+   * `request.requestId`). A missing log rejects once the remaining budget
+   * elapses; the gate then applies the aggregate fail mode. A decode error,
+   * including an unspecified action, rejects and is not a permit.
+   */
   decide(request: DecideRequest): Promise<DecideResponse>;
   nowMonotonicNs(): bigint;
   acceptedFailModeFor(spec: SpecificationFilter): FailMode;
@@ -56,9 +64,13 @@ export interface EnforcementGateOptions {
  * - If no filter/epoch is held → fail-open per ADR-0023 conservative default (S5).
  * - Finds selecting SpecificationFilters whose EventMatch.delivery_mode === DeliveryMode.ASK_AND_BLOCK.
  * - If none ask-and-block: the event is ship-async; the gate is a no-op returning permit.
- * - Builds a DecideRequest with the ProducerEvent + remaining_transport_budget_nanoseconds,
- *   calls decide(), and honors the DecideResponse.action.
- * - On transport error, timeout (budget exhausted), or DEFER: apply the aggregate fail mode (S3).
+ * - Builds a DecideRequest with the ProducerEvent + remaining_transport_budget_nanoseconds.
+ *   `deps.decide` reads the DecideResponse decoded from an OTLP log for that
+ *   `request_id` (`ProbeClient.decideFunc`). It does not call
+ *   SentinelDecisionService/Decide. The gate honors `DecideResponse.action`.
+ * - On transport error, timeout (no matching log before the remaining budget),
+ *   or DEFER: apply the aggregate fail mode (S3). An unspecified action is not
+ *   a permit.
  * - A *missing* `nowMonotonicNs` callable degrades to the aggregate fail mode with the bare
  *   reason `clock-unavailable`, matching the nil/None guards in the Go, Python and .NET ports.
  * - A clock callable that *throws* is left to propagate, matching the other five SDKs. A

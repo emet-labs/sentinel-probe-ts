@@ -11,12 +11,16 @@
 // The reference live path is OTLP/HTTP protobuf (#398). Ended spans are exported to
 // Sentinel, and Verdicts return as OTLP logs to the Probe log receiver. ADR-0002's
 // limit on OpenTelemetry talking back is excepted for this Probe wire only.
-// `createSentinelTransport` remains compiled for the Connect client; the OTLP path
-// does not call SentinelDecisionService/Decide. Filter push and DecideResponse
-// return are later issues.
+// `createSentinelTransport` remains compiled for the Connect client. The
+// enforcement gate does not call SentinelDecisionService/Decide: it reads a
+// DecideResponse from the OTLP log receiver. Event Filter push is a later issue.
 
 // Client
-export { ProbeClient, type ProbeClientConfig } from "./client/probe-client";
+export {
+  ProbeClient,
+  type ProbeClientConfig,
+  type DecisionSource,
+} from "./client/probe-client";
 export { createFilterStore, type FilterStore } from "./client/filter-store";
 export {
   createSentinelTransport,
@@ -44,7 +48,7 @@ export {
   type ProbeTracer,
 } from "./emission/otel-bridge";
 
-// OTLP log receiver (Verdicts back to this process)
+// OTLP log receiver (Verdicts and DecideResponses back to this process)
 export {
   startVerdictLogReceiver,
   VERDICT_PAYLOAD_TYPE,

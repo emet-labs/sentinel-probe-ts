@@ -1,12 +1,18 @@
 import { gzipSync } from "node:zlib";
 import { describe, it, expect, afterEach } from "vitest";
 import { create, toBinary } from "@bufbuild/protobuf";
-import { VerdictOutcome, VerdictSchema } from "../../src/generated";
+import {
+  DecisionAction,
+  DecideResponseSchema,
+  VerdictOutcome,
+  VerdictSchema,
+} from "../../src/generated";
 import { startVerdictLogReceiver } from "../../src/otlp/log-receiver";
 import {
   DECIDE_RESPONSE_PAYLOAD_TYPE,
   encodeProbeLogExport,
   EVENT_FILTER_PAYLOAD_TYPE,
+  REQUEST_ID_ATTRIBUTE,
   VERDICT_PAYLOAD_TYPE,
 } from "../../src/otlp/log-codec";
 import type { VerdictLogReceiver } from "../../src/otlp/log-receiver";
@@ -59,9 +65,21 @@ describe("Verdict log receiver", () => {
     expect(receiver.verdicts()).toHaveLength(3);
   });
 
-  it("rejects DecideResponse and EventFilter logs", async () => {
+  it("stores a DecideResponse without treating it as a Verdict, and rejects an Event Filter", async () => {
     const receiver = await start();
+    const response = create(DecideResponseSchema, {
+      requestId: "req-1",
+      action: DecisionAction.DENY,
+    });
     const decide = await post(
+      receiver,
+      encodeProbeLogExport({
+        payloadType: DECIDE_RESPONSE_PAYLOAD_TYPE,
+        body: toBinary(DecideResponseSchema, response),
+        attributes: [{ key: REQUEST_ID_ATTRIBUTE, value: "req-1" }],
+      }),
+    );
+    const malformed = await post(
       receiver,
       encodeProbeLogExport({
         payloadType: DECIDE_RESPONSE_PAYLOAD_TYPE,
@@ -75,7 +93,8 @@ describe("Verdict log receiver", () => {
         body: new Uint8Array([1, 2, 3]),
       }),
     );
-    expect(decide.status).toBe(400);
+    expect(decide.status).toBe(200);
+    expect(malformed.status).toBe(400);
     expect(filter.status).toBe(400);
     expect(receiver.verdicts()).toEqual([]);
   });

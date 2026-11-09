@@ -18,7 +18,11 @@ import {
   enforcementGate,
   type EnforcementGateDeps,
 } from "../../src/enforcement/enforcement-gate";
-import { createMockDecideServer, makeResponse } from "./mock-decide-server";
+import {
+  supplyDecision,
+  makeResponse,
+  type SuppliedDecision,
+} from "./supply-decision";
 import type {
   EventFilter,
   ProducerEvent,
@@ -59,7 +63,7 @@ function makeFilter(epoch: bigint, specs: SpecificationFilter[]): EventFilter {
 }
 
 function makeDeps(
-  mock: ReturnType<typeof createMockDecideServer>,
+  mock: SuppliedDecision,
   nowNs: bigint,
   acceptedFailModeFor?: (spec: SpecificationFilter) => FailMode,
 ): EnforcementGateDeps {
@@ -94,7 +98,7 @@ describe("enforcementGate", () => {
   );
 
   it("permit", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const result = await enforcementGate(
@@ -109,7 +113,7 @@ describe("enforcementGate", () => {
   });
 
   it("deny", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DENY),
     });
     const result = await enforcementGate(
@@ -123,7 +127,7 @@ describe("enforcementGate", () => {
   });
 
   it("defer with budget remaining", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const result = await enforcementGate(
@@ -137,7 +141,7 @@ describe("enforcementGate", () => {
   });
 
   it("defer budget exhausted, fail-open", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const result = await enforcementGate(
@@ -151,7 +155,7 @@ describe("enforcementGate", () => {
   });
 
   it("defer budget exhausted, fail-closed contracted", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const result = await enforcementGate(
@@ -165,7 +169,7 @@ describe("enforcementGate", () => {
   });
 
   it("transport throws, fail-open default", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       throw: new Error("connection refused"),
     });
     const result = await enforcementGate(
@@ -179,7 +183,7 @@ describe("enforcementGate", () => {
   });
 
   it("transport throws, fail-closed contracted", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       throw: new Error("connection refused"),
     });
     const result = await enforcementGate(
@@ -193,7 +197,7 @@ describe("enforcementGate", () => {
   });
 
   it("fail-closed declared but no contract accepted → downgrade to fail-open", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       throw: new Error("connection refused"),
     });
     const result = await enforcementGate(
@@ -207,7 +211,7 @@ describe("enforcementGate", () => {
   });
 
   it("S3 aggregate: mixed fail modes, transport error → fail-closed wins", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       throw: new Error("connection refused"),
     });
     const openSpec = makeSpec(
@@ -237,7 +241,7 @@ describe("enforcementGate", () => {
   });
 
   it("no enforcing (ship-async) specs → permit (no-op)", async () => {
-    const mock = createMockDecideServer();
+    const mock = supplyDecision();
     const result = await enforcementGate(
       makeEvent("transfer.initiated"),
       makeFilter(epoch, [shipAsyncSpec]),
@@ -250,7 +254,7 @@ describe("enforcementGate", () => {
   });
 
   it("S7: budget exhausted before call → applies fail mode without calling decide", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const result = await enforcementGate(
@@ -265,7 +269,7 @@ describe("enforcementGate", () => {
   });
 
   it("DecisionAction.UNSPECIFIED → applies fail mode (not a blind permit)", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.UNSPECIFIED),
     });
     const result = await enforcementGate(
@@ -279,7 +283,7 @@ describe("enforcementGate", () => {
   });
 
   it("S4: monotonic budget via injected clock", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const nowNs = 5000n;
@@ -295,7 +299,7 @@ describe("enforcementGate", () => {
   });
 
   it("uses the Specification budget when caller deadline is undefined", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const result = await enforcementGate(
@@ -310,7 +314,7 @@ describe("enforcementGate", () => {
   });
 
   it("effective budget is the minimum across multiple eligible Specifications", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const specA = makeSpec(
@@ -346,7 +350,7 @@ describe("enforcementGate", () => {
   });
 
   it("DEFER is gated by the minimum eligible Specification budget, not the largest", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const specA = makeSpec(
@@ -387,7 +391,7 @@ describe("enforcementGate", () => {
   });
 
   it("a smaller caller deadline still bounds the minimum Specification budget", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const specA = makeSpec(
@@ -416,7 +420,7 @@ describe("enforcementGate", () => {
   });
 
   it("without a caller deadline, DEFER still times out once the Specification budget is exhausted", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     // No caller deadline is passed at all: the Specification's own budget must be
@@ -444,7 +448,7 @@ describe("enforcementGate", () => {
   });
 
   it("S6: no budget, transport error, fail-open", async () => {
-    const mock = createMockDecideServer({ throw: new Error("timeout") });
+    const mock = supplyDecision({ throw: new Error("timeout") });
     const result = await enforcementGate(
       makeEvent("transfer.initiated"),
       makeFilter(epoch, [askBlockSpec]),
@@ -456,7 +460,7 @@ describe("enforcementGate", () => {
   });
 
   it("S5: no filter held → no-filter (fail-open), no decide call", async () => {
-    const mock = createMockDecideServer();
+    const mock = supplyDecision();
     const result = await enforcementGate(
       makeEvent("transfer.initiated"),
       undefined,
@@ -470,7 +474,7 @@ describe("enforcementGate", () => {
   });
 
   it("S5: filter held, epoch unset → no-filter (fail-open)", async () => {
-    const mock = createMockDecideServer();
+    const mock = supplyDecision();
     const filterNoEpoch = create(EventFilterSchema, {
       specifications: [askBlockSpec],
     });
@@ -486,7 +490,7 @@ describe("enforcementGate", () => {
   });
 
   it("idempotency key flows through to DecideRequest", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     await enforcementGate(
@@ -500,7 +504,7 @@ describe("enforcementGate", () => {
   });
 
   it("filterEpoch audited in every outcome", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const result = await enforcementGate(
@@ -514,7 +518,7 @@ describe("enforcementGate", () => {
   });
 
   it("G5: unresolved reason surfaced in SpecificationDecision", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER, [
         {
           specificationId: "spec-1",
@@ -540,7 +544,7 @@ describe("enforcementGate", () => {
     [EvaluationMode.DETECT, Readiness.ACTIVE],
     [EvaluationMode.ENFORCE, Readiness.WARMING],
   ])("excludes inactive mode/readiness %s/%s", async (mode, readiness) => {
-    const mock = createMockDecideServer();
+    const mock = supplyDecision();
     const spec = makeSpec(
       ["transfer.initiated"],
       FailMode.CLOSED,
@@ -580,7 +584,7 @@ describe("enforcementGate", () => {
   }
 
   it("clock throw at the anchor read propagates, no decide call", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const { clock, state } = failingClockAt(1);
@@ -600,7 +604,7 @@ describe("enforcementGate", () => {
   });
 
   it("clock throw at the pre-call remaining-budget read propagates, no decide call", async () => {
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const { clock, state } = failingClockAt(2);
@@ -623,7 +627,7 @@ describe("enforcementGate", () => {
     // This is the regression test for the narrowed try in step 7. While the try still wrapped
     // handleDecideResponse, this throw came back as fail-open-permit with the clock's own
     // message as the transport reason — a non-transport fault reported as a failed ask.
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const { clock, state } = failingClockAt(3);
@@ -646,7 +650,7 @@ describe("enforcementGate", () => {
     // The rejected catch-and-degrade plan argued an escaping throw bypasses the partner's
     // declared fail mode. It does, deliberately: the fail mode covers a failed ask, not a
     // broken host clock, and a silent deny would hide the caller's bug.
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.DEFER),
     });
     const { clock } = failingClockAt(3);
@@ -667,7 +671,7 @@ describe("enforcementGate", () => {
   it("a missing clock callable still degrades to clock-unavailable", async () => {
     // The other half of the ruling: only the *throwing* clock changed. An absent callable is
     // still the documented degradation, as it is in Go, Python and .NET.
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       response: makeResponse(DecisionAction.PERMIT),
     });
     const deps = makeDeps(mock, 0n);
@@ -690,7 +694,7 @@ describe("enforcementGate", () => {
   it("a transport throw still reports the transport error", async () => {
     // Guards the narrowed try from the other side: covering the await alone must not change
     // how a genuine transport failure is labelled.
-    const mock = createMockDecideServer({
+    const mock = supplyDecision({
       throw: new Error("connection refused"),
     });
     const result = await enforcementGate(
@@ -707,7 +711,7 @@ describe("enforcementGate", () => {
   });
 
   it("treats a missing eligible budget as exhausted without reading clock or deciding", async () => {
-    const mock = createMockDecideServer();
+    const mock = supplyDecision();
     const spec = makeSpec(
       ["transfer.initiated"],
       FailMode.OPEN,

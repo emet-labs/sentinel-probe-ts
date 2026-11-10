@@ -1,4 +1,10 @@
 {
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@sentinel-proto-gen/*": ["../../.generated/typescript/*"]
+    }
+  },
   "files": [],
   "references": [
     { "path": "./tsconfig.build.json" },

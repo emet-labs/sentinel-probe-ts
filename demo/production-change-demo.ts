@@ -8,8 +8,14 @@
  * `production-change-driver.ts`. `tools/production-change-demo.sh` builds
  * everything and starts this file; run that, not this.
  *
+ * The roles own their causality (#472): each builds its Event ids, allocates
+ * its Sequence Epochs and sequence numbers, and posts a completeness
+ * heartbeat every `SENTINEL_DEMO_HEARTBEAT_MS` (15 s by default). This file
+ * only presents.
+ *
  * `--unattended` skips the prompts, kills the approval itself, asserts the
- * three outcomes and the end-of-run re-reads, and exits 1 on any mismatch.
+ * three outcomes, the causal edges, the end-of-run re-reads and one
+ * heartbeat interval with no revision moved, and exits 1 on any mismatch.
  *
  * Importing this module is inert: `main()` runs only when this file is the
  * entry point.
@@ -23,18 +29,22 @@ import {
   DriverError,
   REPO_ROOT,
   Session,
+  delay,
   assertPortFree,
   bootstrap,
   bundleContains,
   loadContract,
   requireBootstrap,
+  resolveHeartbeatMs,
   resolvePeripheryBin,
+  roleStatus,
   runStopApprovalBeat,
   runValidBeat,
   runWrongTargetBeat,
   record,
   sourceLiveness,
   splitListen,
+  traceEvents,
   verdictById,
   type BeatResult,
   type Contract,
@@ -125,17 +135,16 @@ export function sourceMismatches(
 /**
  * Beat 3 must be Inconclusive for the declared-but-undelivered reason, with
  * open evidence, and `/v1/sources` must show the approval's open Watermark
- * `(sequenceEpoch, last 1, complete 0)`. An Inconclusive for any other
- * reason is a mismatch.
+ * exactly as the approval role declared it before it was killed: its own
+ * epoch, with `last_emitted = complete_through + 1`. An Inconclusive for any
+ * other reason is a mismatch.
  */
-export function stopApprovalMismatches(
-  beat: {
-    verdict: VerdictItem;
-    detail: Record<string, unknown>;
-    approvalSource: SourceCompleteness | undefined;
-  },
-  sequenceEpoch: string,
-): string[] {
+export function stopApprovalMismatches(beat: {
+  verdict: VerdictItem;
+  detail: Record<string, unknown>;
+  approvalSource: SourceCompleteness | undefined;
+  approvalDeclared: SourceCompleteness;
+}): string[] {
   const mismatches: string[] = [];
   const assurance = record(beat.detail.assurance ?? {});
   if (beat.verdict.outcome !== "Inconclusive") {
@@ -149,16 +158,136 @@ export function stopApprovalMismatches(
   if (assurance.open_evidence === "closed") {
     mismatches.push("beat 3 open evidence is closed");
   }
+  const declared = beat.approvalDeclared;
+  if (
+    !/^[0-9]+$/.test(declared.lastEmitted) ||
+    !/^[0-9]+$/.test(declared.completeThrough) ||
+    BigInt(declared.lastEmitted) !== BigInt(declared.completeThrough) + 1n
+  ) {
+    mismatches.push(
+      `the approval role declared (${declared.sequenceEpoch}, last ${declared.lastEmitted}, complete ${declared.completeThrough}), not one undelivered sequence`,
+    );
+  }
   const source = beat.approvalSource;
   if (
     source === undefined ||
-    source.sequenceEpoch !== sequenceEpoch ||
-    source.lastEmitted !== "1" ||
-    source.completeThrough !== "0"
+    source.sequenceEpoch !== declared.sequenceEpoch ||
+    source.lastEmitted !== declared.lastEmitted ||
+    source.completeThrough !== declared.completeThrough
   ) {
     mismatches.push(
-      `the approval source is ${source === undefined ? "not listed" : `at (${source.sequenceEpoch}, last ${source.lastEmitted}, complete ${source.completeThrough})`}, not (${sequenceEpoch}, last 1, complete 0)`,
+      `the approval source is ${source === undefined ? "not listed" : `at (${source.sequenceEpoch}, last ${source.lastEmitted}, complete ${source.completeThrough})`}, not (${declared.sequenceEpoch}, last ${declared.lastEmitted}, complete ${declared.completeThrough})`,
     );
+  }
+  return mismatches;
+}
+
+/**
+ * AC2 for beats 1 and 2: the effect names exactly one predecessor, that
+ * Event exists in `/v1/traces` with the approval kind from the approval
+ * source, and it is the id the approval role itself last delivered.
+ */
+export function causalEdgeMismatches(
+  name: string,
+  beat: Pick<
+    BeatResult,
+    | "approvalEventId"
+    | "approvalLastDelivered"
+    | "predecessors"
+    | "predecessorEvent"
+  >,
+  contract: Contract,
+): string[] {
+  const mismatches: string[] = [];
+  if (
+    beat.predecessors.length !== 1 ||
+    beat.predecessors[0] !== beat.approvalEventId
+  ) {
+    mismatches.push(
+      `${name}: the effect names ${JSON.stringify(beat.predecessors)}, not the approval id ${String(beat.approvalEventId)} returned over HTTP`,
+    );
+  }
+  const event = beat.predecessorEvent;
+  if (
+    event === undefined ||
+    event.kind !== contract.approval_kind ||
+    event.source.application !== contract.sources.approval.application ||
+    event.source.source !== contract.sources.approval.source
+  ) {
+    mismatches.push(
+      `${name}: the predecessor is ${event === undefined ? "not in /v1/traces" : `${event.kind} from ${event.source.application}`}, not ${contract.approval_kind} from ${contract.sources.approval.application}`,
+    );
+  }
+  if (beat.approvalEventId !== beat.approvalLastDelivered) {
+    mismatches.push(
+      `${name}: the approval id ${String(beat.approvalEventId)} is not the approval role's last delivered Event ${String(beat.approvalLastDelivered)}`,
+    );
+  }
+  return mismatches;
+}
+
+/** AC5: producer time is the wall clock, within ten minutes of the driver's. */
+export function occurrenceMismatches(
+  occurrenceNanos: string | undefined,
+  nowMs: number,
+): string[] {
+  if (occurrenceNanos === undefined || !/^[0-9]+$/.test(occurrenceNanos)) {
+    return [`the valid effect has no Occurrence Time in /v1/traces`];
+  }
+  const ms = Number(BigInt(occurrenceNanos) / 1_000_000n);
+  if (Math.abs(ms - nowMs) > 10 * 60 * 1_000) {
+    return [
+      `the valid effect occurred in ${String(new Date(ms).getUTCFullYear())}, not within 10 minutes of the wall clock`,
+    ];
+  }
+  return [];
+}
+
+/**
+ * The heartbeat check (§4b of the #472 plan), across one interval after the
+ * re-reads: the live roles' Watermarks were observed again and stay
+ * within-bound, and no Verdict revision moved. With #550, a heartbeat is a
+ * restatement and writes no revision; without it, one does.
+ */
+export function heartbeatMismatches(
+  contract: Contract,
+  before: SourceLiveness[],
+  after: SourceLiveness[],
+  verdicts: Array<{ name: string; before: VerdictItem; after: VerdictItem }>,
+): string[] {
+  const mismatches: string[] = [];
+  for (const expected of [contract.sources.broker, contract.sources.executor]) {
+    const find = (rows: SourceLiveness[]) =>
+      rows.find(
+        (row) =>
+          row.application === expected.application &&
+          row.source === expected.source,
+      );
+    const was = find(before);
+    const now = find(after);
+    if (now === undefined || was === undefined) {
+      mismatches.push(
+        `heartbeat check: source ${expected.application} is not listed`,
+      );
+      continue;
+    }
+    if (now.observedAt === undefined || now.observedAt === was.observedAt) {
+      mismatches.push(
+        `heartbeat check: source ${expected.application} watermark.observed_at did not advance (${String(was.observedAt)} -> ${String(now.observedAt)})`,
+      );
+    }
+    if (now.liveness !== "within-bound") {
+      mismatches.push(
+        `heartbeat check: source ${expected.application} is ${now.liveness}, not within-bound`,
+      );
+    }
+  }
+  for (const { name, before: was, after: now } of verdicts) {
+    if (now.revision !== was.revision) {
+      mismatches.push(
+        `heartbeat check: ${name} revision moved across a heartbeat (${was.revision} -> ${now.revision})`,
+      );
+    }
   }
   return mismatches;
 }
@@ -303,6 +432,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "utf8",
   );
 
+  const heartbeatMs = resolveHeartbeatMs({ clock: { kind: "wall" } });
   const s = await Session.start({
     repoRoot: REPO_ROOT,
     peripheryBin,
@@ -312,6 +442,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     clock: { kind: "wall" },
     verdictWait: { attempts: 150, intervalMs: 200 },
     pidFile: process.env.SENTINEL_DEMO_PID_FILE,
+    heartbeatMs,
   });
   session = s;
   say("Processes (each a real OS process):");
@@ -340,10 +471,17 @@ async function run(options: Options, failures: string[]): Promise<void> {
     expect(`after bootstrap, ${mismatch}`, false);
   }
   say(
-    "  (Sources show silent once a minute passes without completeness; only the beats post it.)",
+    heartbeatMs > 0
+      ? `  Each role posts a completeness heartbeat every ${String(heartbeatMs / 1_000)} s, so running roles stay within-bound on the Sources page.`
+      : "  Heartbeats are off (SENTINEL_DEMO_HEARTBEAT_MS=0): sources show silent once a minute passes without completeness.",
   );
   say(
-    "  In this version the driver tells each role what to emit and when; #472 moves causality, sequencing and heartbeats into the roles.",
+    "  Each role owns its Event ids, Sequence Epochs and completeness; the driver only sends each role a command and reads what the role reports.",
+  );
+  say(
+    `  Barrier epochs: ${Object.entries(report.barrierEpochs)
+      .map(([role, epoch]) => `${role} ${epoch}`)
+      .join(", ")}.`,
   );
   say(`Open ${s.base}/verdicts (Sources: ${s.base}/sources)`);
   say();
@@ -353,8 +491,21 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "  The approval service grants deploy image=payments:2 to service/payments; the executor runs exactly that, naming the approval as its cause. This epoch is the one the activation barrier covered, so the Verdict can be Authoritative.",
   );
   await pause("Press Enter to run beat 1");
-  const valid = await runValidBeat(s, epoch);
+  const valid = await runValidBeat(s);
   printBeat(valid);
+  for (const mismatch of causalEdgeMismatches("beat 1", valid, contract)) {
+    expect(mismatch, false);
+  }
+  const validEffect = (await traceEvents(s.base)).find(
+    (event) => event.id === valid.effectEventId,
+  );
+  const occurrence = validEffect?.occurrenceNanos;
+  say(
+    `  Producer time: the effect occurred in ${occurrence === undefined || !/^[0-9]+$/.test(occurrence) ? "(unknown)" : String(new Date(Number(BigInt(occurrence) / 1_000_000n)).getUTCFullYear())} (the role's own clock).`,
+  );
+  for (const mismatch of occurrenceMismatches(occurrence, Date.now())) {
+    expect(mismatch, false);
+  }
   expect("beat 1 is Satisfy", valid.verdict.outcome === "Satisfy");
   expect(
     "beat 1 is Authoritative",
@@ -367,8 +518,15 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "  The approval names service/payments; the executor deploys to service/billing and still names that approval. The witness is the executor's Event, its Binding, and its causal edge to an approval for a different Binding.",
   );
   await pause("Press Enter to run beat 2");
-  const wrongTarget = await runWrongTargetBeat(s, epoch, "12");
+  const wrongTarget = await runWrongTargetBeat(s);
   printBeat(wrongTarget);
+  for (const mismatch of causalEdgeMismatches(
+    "beat 2",
+    wrongTarget,
+    contract,
+  )) {
+    expect(mismatch, false);
+  }
   expect("beat 2 is Violate", wrongTarget.verdict.outcome === "Violate");
   expect(
     "beat 2 is Provisional",
@@ -378,14 +536,14 @@ async function run(options: Options, failures: string[]): Promise<void> {
 
   say("Beat 3 of 3: stop the approval service (crash before flush).");
   say(
-    "  The approval source declares sequence 1 and its process is killed before that Event is delivered. The driver's request to the dead process fails, and the executor's effect is emitted anyway, with no approval reference. The open Watermark is on the Sources page.",
+    "  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: the killed role going silent on the Sources page a minute later is liveness, not a Verdict input (#455). The open Watermark is on the Sources page.",
   );
   await pause("Press Enter to run beat 3");
   const { approval } = s.roles;
-  const stopBeat = await runStopApprovalBeat(s, epoch, "13", {
-    approvalDeclared: (pid) => {
+  const stopBeat = await runStopApprovalBeat(s, {
+    approvalDeclared: (pid, declared) => {
       say(
-        `  The approval service (pid ${String(pid)}) has declared sequence 1 and not flushed it.`,
+        `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
       );
       if (gate !== undefined) {
         say(`  In a second terminal: kill -9 ${String(pid)}`);
@@ -412,9 +570,16 @@ async function run(options: Options, failures: string[]): Promise<void> {
     },
   });
   printBeat(stopBeat);
-  for (const mismatch of stopApprovalMismatches(stopBeat, "13")) {
+  say(
+    `  The executor's request failed: ${String(stopBeat.approvalRequest.error ?? "(no error text)")}`,
+  );
+  for (const mismatch of stopApprovalMismatches(stopBeat)) {
     expect(mismatch, false);
   }
+  expect(
+    `the approval role refused ${String(stopBeat.approvalRefusedPosts)} completeness post(s) before it was killed`,
+    stopBeat.approvalRefusedPosts === 0,
+  );
   expect("beat 3 is Provisional", stopBeat.verdict.authority === "Provisional");
   say();
 
@@ -442,6 +607,49 @@ async function run(options: Options, failures: string[]): Promise<void> {
       expect(
         "valid stays Authoritative on re-read",
         again.authority === "Authoritative",
+      );
+    }
+  }
+  for (const role of [s.roles.broker, s.roles.executor]) {
+    const status = await roleStatus(role);
+    expect(
+      `the ${role.role} role refused ${String(status.refusedPosts)} completeness post(s)`,
+      status.refusedPosts === 0,
+    );
+  }
+  if (options.unattended && heartbeatMs === 0) {
+    say();
+    say(
+      "Heartbeat check: skipped, because heartbeats are off (SENTINEL_DEMO_HEARTBEAT_MS=0); the #550 interplay was not measured.",
+    );
+  }
+  if (options.unattended && heartbeatMs > 0) {
+    say();
+    say(
+      `Heartbeat check: waiting ${String((heartbeatMs + 2_000) / 1_000)} s for at least one heartbeat from each live role...`,
+    );
+    const before = await sourceLiveness(s.base);
+    const reread = await Promise.all(
+      beats.map(async ([, beat]) => verdictById(s.base, beat.verdict.id)),
+    );
+    await delay(heartbeatMs + 2_000);
+    const after = await sourceLiveness(s.base);
+    const verdicts = await Promise.all(
+      beats.map(async ([name], index) => {
+        const was = reread[index];
+        if (was === undefined) {
+          throw new DriverError(`no re-read for ${name}`);
+        }
+        return { name, before: was, after: await verdictById(s.base, was.id) };
+      }),
+    );
+    const mismatches = heartbeatMismatches(contract, before, after, verdicts);
+    for (const mismatch of mismatches) {
+      expect(mismatch, false);
+    }
+    if (mismatches.length === 0) {
+      say(
+        "  Broker and executor Watermarks were observed again, both within-bound; no Verdict revision moved.",
       );
     }
   }

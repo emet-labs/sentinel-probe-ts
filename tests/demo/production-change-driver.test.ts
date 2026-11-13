@@ -9,8 +9,11 @@ import {
 } from "../../demo/generated-resolver";
 import {
   ADR_0019_DISCLAIMER,
+  causalEdgeMismatches,
   createEnterGate,
   createShutdown,
+  heartbeatMismatches,
+  occurrenceMismatches,
   signalExitCode,
   sourceMismatches,
   stopApprovalMismatches,
@@ -18,19 +21,26 @@ import {
 import {
   DriverError,
   REPO_ROOT,
+  assertDriverPost,
   assertPortFree,
+  bootstrap,
   loadContract,
   peripheryEnv,
+  postRaw,
+  requireBootstrap,
   resolvePeripheryBin,
   reviewBody,
   roleArgs,
+  roleEnv,
   runStopApprovalBeat,
+  runValidBeat,
   runWrongTargetBeat,
   splitListen,
-  type Role,
+  type BootstrapSession,
   type RoleProc,
-  type BeatSession,
+  type SourceLiveness,
 } from "../../demo/production-change-driver";
+import { parseCommand, type Role } from "../../demo/role-commands";
 
 const ROOT = "/repo";
 
@@ -102,6 +112,7 @@ describe("peripheryEnv", () => {
           kind: "pinned",
           observationNanos: 1_700_000_001_000_000_000n,
           reviewNanos: 1_700_000_000_000_000_000n,
+          producerNanos: 1_700_000_000_000_000_000n,
         },
       },
       "http://127.0.0.1:1/v1/logs",
@@ -235,19 +246,32 @@ describe("listen address (IPv6)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Beat command order (§0.1 of the #471 plan): in every post-barrier beat the
-// executor, the trigger source, opens the new Sequence Epoch before the
-// approval posts anything, so a mixed window never holds an old trigger.
+// The driver is a presenter (#472). Fake roles parse every driver command
+// with the real per-command allowlist (AC1, driver side); a fake periphery
+// records every driver POST. In every post-barrier beat the executor opens
+// its epoch before the approval posts anything; the roles enforce it, and
+// the beat order below is what the driver asks for.
 // ---------------------------------------------------------------------------
 
 const contract = loadContract(REPO_ROOT);
+const DISTINCTIVE_URL = "http://127.0.0.1:1/v1/approvals?x=Ab%2F";
+
+interface FakeTrace {
+  id: string;
+  kind: string;
+  application: string;
+  predecessors: string[];
+}
 
 interface FakePeriphery {
   base: string;
+  posts: string[];
+  traces: FakeTrace[];
+  reviewed: boolean;
   close(): Promise<void>;
 }
 
-/** Canned periphery: one Verdict per workflow, plus sources and traces. */
+/** Canned periphery: bootstrap routes, one Verdict per workflow, sources and traces. */
 async function fakePeriphery(
   outcomes: Record<string, string>,
   sources: unknown[] = [],
@@ -260,11 +284,39 @@ async function fakePeriphery(
     specification_id: contract.specification_id,
     binding: `actor=a|workflow=${workflow}`,
   }));
+  const fake: FakePeriphery = {
+    base: "",
+    posts: [],
+    traces: [],
+    reviewed: false,
+    close: () => Promise.resolve(),
+  };
+  let active = false;
+  const spec = () => ({
+    specification_id: contract.specification_id,
+    readiness: active ? "active" : "warming",
+    evaluation_mode: "shadow",
+    may_notify: false,
+  });
   const server = createHttpServer((request, response) => {
     const url = request.url ?? "";
+    let status = 200;
     let body: unknown = {};
-    if (url === "/v1/verdicts") {
-      body = { items: rows };
+    if (request.method === "POST") {
+      fake.posts.push(url);
+      if (url.endsWith("/review")) fake.reviewed = true;
+      if (url === "/v1/filters/advance-readiness") active = true;
+      if (url === "/v1/decide") status = 404;
+    } else if (url === "/healthz") {
+      body = {};
+    } else if (url === "/v1/filters/current") {
+      body = fake.reviewed
+        ? { filter: { epoch: 5, specifications: [spec()] } }
+        : { filter: null };
+    } else if (url.startsWith("/v1/candidates/")) {
+      body = { promotion_blockers: [] };
+    } else if (url === "/v1/verdicts") {
+      body = { items: fake.reviewed ? rows : [] };
     } else if (url.startsWith("/v1/verdicts/")) {
       body = {
         status: "found",
@@ -278,9 +330,25 @@ async function fakePeriphery(
     } else if (url === "/v1/sources") {
       body = { items: sources };
     } else if (url.startsWith("/v1/traces")) {
-      body = { items: [] };
+      body = {
+        items: [
+          {
+            events: fake.traces.map((event) => ({
+              id: event.id,
+              kind: event.kind,
+              source: {
+                monitored_application_id: event.application,
+                source_id: contract.sources.approval.source,
+              },
+              causal_predecessors: event.predecessors,
+              occurrence: { nanoseconds: 1 },
+            })),
+          },
+        ],
+      };
     }
-    response.writeHead(200, { "content-type": "application/json" });
+    request.resume();
+    response.writeHead(status, { "content-type": "application/json" });
     response.end(JSON.stringify(body));
   });
   await new Promise<void>((resolve) => {
@@ -290,151 +358,501 @@ async function fakePeriphery(
   if (address === null || typeof address === "string") {
     throw new Error("no port");
   }
-  return {
-    base: `http://127.0.0.1:${String(address.port)}`,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      }),
-  };
+  fake.base = `http://127.0.0.1:${String(address.port)}`;
+  fake.close = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  return fake;
 }
 
-/** A role that records every command into the shared log. */
-function fakeRole(
-  role: Role,
-  log: string[],
-  state: { approvalDead: boolean },
-): RoleProc {
+interface FakeState {
+  log: string[];
+  periphery: FakePeriphery;
+  epoch: Record<Role, bigint>;
+  connectedApprovalUrl?: string;
+  lastDelivered?: string;
+  /** The approval role reports a different lastDelivered than it returned. */
+  lieAboutApproval: boolean;
+  stallNext: boolean;
+  stalledPosted: number;
+  stalled?: { sequenceEpoch: string; posted: number };
+  /** Resolves the executor's pending request once the approval is dead. */
+  releaseRequest?: (reply: Record<string, unknown>) => void;
+  /** The executor exits while its request is pending. */
+  executorExitsDuringRequest: boolean;
+  /** A role allocates during bootstrap. */
+  moveEpochOnFilter?: Role;
+  failedReservation: boolean;
+  /** Whether each role has spent its barrier epoch's reserved slot. */
+  spent: Record<"approval" | "executor", boolean>;
+}
+
+/** The epoch a role's next action uses: E0 first, then a new one each time. */
+function nextEpoch(state: FakeState, role: "approval" | "executor"): boolean {
+  if (!state.spent[role]) {
+    state.spent[role] = true;
+    return false;
+  }
+  state.epoch[role] += 1n;
+  return true;
+}
+
+/** A role that parses every command with the real allowlist and records it. */
+function fakeRole(role: Role, state: FakeState): RoleProc {
+  const reply = (fields: Record<string, unknown>) =>
+    Promise.resolve({ ok: true, ...fields });
   return {
     role,
     pid: role === "approval" ? 101 : role === "broker" ? 102 : 103,
     probeLogUrl: "http://127.0.0.1:1/v1/logs",
+    ...(role === "approval" ? { approvalUrl: DISTINCTIVE_URL } : {}),
     proc: new ChildProcess(),
     exited: Promise.resolve(),
     ask: (command) => {
-      if (role === "approval" && state.approvalDead) {
-        return Promise.reject(new DriverError("approval exited SIGKILL"));
+      const parsed = parseCommand(role, JSON.stringify(command));
+      state.log.push(`${role} ${parsed.cmd}`);
+      const epoch = state.epoch[role];
+      switch (parsed.cmd) {
+        case "connect":
+          if (role === "executor") {
+            state.connectedApprovalUrl = parsed.approvalUrl;
+          }
+          return reply({ cmd: "connect", posts: [200] });
+        case "status": {
+          const acknowledged = state.periphery.reviewed ? "5" : "0";
+          if (
+            state.periphery.reviewed &&
+            state.moveEpochOnFilter === role &&
+            epoch < 1_000_001n
+          ) {
+            state.epoch[role] = 1_000_001n;
+          }
+          return reply({
+            cmd: "status",
+            sequenceEpoch: state.epoch[role].toString(),
+            lastEmitted: "1",
+            completeThrough: "0",
+            acknowledgedFilterEpoch: acknowledged,
+            lastPost: { status: 200, filterEpoch: acknowledged },
+            refusedPosts: 0,
+            ...(role === "approval" && state.lastDelivered !== undefined
+              ? {
+                  lastDelivered: {
+                    eventId: state.lieAboutApproval
+                      ? "approval-somebody-else"
+                      : state.lastDelivered,
+                    sequenceEpoch: epoch.toString(),
+                    sequenceNumber: "1",
+                  },
+                }
+              : {}),
+            ...(role === "approval" && state.stalled !== undefined
+              ? {
+                  stalled: {
+                    sequenceEpoch: state.stalled.sequenceEpoch,
+                    lastEmitted: "1",
+                    completeThrough: "0",
+                    posted: state.stalled.posted,
+                  },
+                }
+              : {}),
+            ...(role === "executor"
+              ? {
+                  reservations: {
+                    "change-approval-silent": {
+                      approval: state.failedReservation ? "failed" : "pending",
+                    },
+                  },
+                }
+              : {}),
+          });
+        }
+        case "execute-unapproved":
+          if (parsed.handle !== undefined) {
+            return reply({
+              ok: false,
+              cmd: parsed.cmd,
+              error: `executor will not emit as ${parsed.handle}`,
+            });
+          }
+          return reply({
+            cmd: parsed.cmd,
+            posts: [200],
+            eventId: `executor-${epoch.toString()}-1`,
+            identity: parsed.identity.workflow,
+          });
+        case "stall-next":
+          state.stallNext = true;
+          return reply({ cmd: parsed.cmd });
+        case "request-approval": {
+          const opened = nextEpoch(state, "executor") ? [200] : [];
+          if (state.stallNext) {
+            state.stallNext = false;
+            nextEpoch(state, "approval");
+            state.stalled = {
+              sequenceEpoch: state.epoch.approval.toString(),
+              posted: state.stalledPosted,
+            };
+            if (state.executorExitsDuringRequest) {
+              return Promise.reject(new DriverError("executor exited 1"));
+            }
+            return new Promise((resolve) => {
+              state.releaseRequest = resolve;
+            }).then(() => ({
+              ok: false,
+              cmd: parsed.cmd,
+              posts: opened,
+              error: "the approval request failed: socket hang up",
+            }));
+          }
+          nextEpoch(state, "approval");
+          const eventId = `approval-${state.epoch.approval.toString()}-1`;
+          state.lastDelivered = eventId;
+          state.periphery.traces.push({
+            id: eventId,
+            kind: contract.approval_kind,
+            application: contract.sources.approval.application,
+            predecessors: [],
+          });
+          return reply({
+            cmd: parsed.cmd,
+            posts: opened,
+            approval: {
+              eventId,
+              posts: [200],
+              identity: `identity-${parsed.identity.workflow}`,
+            },
+          });
+        }
+        case "execute": {
+          const eventId = `executor-${state.epoch.executor.toString()}-1`;
+          state.periphery.traces.push({
+            id: eventId,
+            kind: contract.effect_kind,
+            application: contract.sources.executor.application,
+            predecessors:
+              state.lastDelivered === undefined ? [] : [state.lastDelivered],
+          });
+          return reply({
+            cmd: parsed.cmd,
+            posts: [200],
+            eventId,
+            identity: `identity-${parsed.workflow}`,
+          });
+        }
+        default:
+          return reply({ cmd: parsed.cmd });
       }
-      const shape =
-        command.cmd === "completeness"
-          ? `${String(command.sequenceEpoch)}:${String(command.last)}/${String(command.complete)}`
-          : String(command.mode);
-      log.push(`${role} ${String(command.cmd)} ${shape}`);
-      return Promise.resolve({
-        results: [{ status: 200 }],
-        identity: `identity-${role}`,
-      });
     },
   };
 }
 
 function fakeSession(
-  base: string,
-  log: string[],
-): {
-  session: BeatSession;
-  state: { approvalDead: boolean };
-} {
-  const state = { approvalDead: false };
-  const session: BeatSession = {
-    base,
-    cfg: { repoRoot: REPO_ROOT, verdictWait: { attempts: 2, intervalMs: 1 } },
+  periphery: FakePeriphery,
+  overrides: Partial<FakeState> = {},
+): { session: BootstrapSession; state: FakeState } {
+  const state: FakeState = {
+    log: [],
+    periphery,
+    epoch: { approval: 1_000_000n, broker: 1_000_000n, executor: 1_000_000n },
+    lieAboutApproval: false,
+    stallNext: false,
+    stalledPosted: 200,
+    executorExitsDuringRequest: false,
+    failedReservation: true,
+    spent: { approval: false, executor: false },
+    ...overrides,
+  };
+  const session: BootstrapSession = {
+    base: periphery.base,
+    cfg: {
+      repoRoot: REPO_ROOT,
+      verdictWait: { attempts: 2, intervalMs: 1 },
+      clock: { kind: "wall", now: () => 1n },
+    },
     roles: {
-      approval: fakeRole("approval", log, state),
-      broker: fakeRole("broker", log, state),
-      executor: fakeRole("executor", log, state),
+      approval: fakeRole("approval", state),
+      broker: fakeRole("broker", state),
+      executor: fakeRole("executor", state),
     },
   };
   return { session, state };
 }
 
-describe("beat command order", () => {
-  it("wrong target: the executor opens the epoch before any approval command", async () => {
-    const periphery = await fakePeriphery({ "change-wrong-target": "Violate" });
-    const log: string[] = [];
-    const { session } = fakeSession(periphery.base, log);
+const APPROVAL_SOURCE_ROW = (epoch: string) => ({
+  status: "recorded",
+  source: {
+    monitored_application_id: contract.sources.approval.application,
+    source_id: contract.sources.approval.source,
+  },
+  completeness: {
+    sequence_epoch: epoch,
+    last_emitted: "1",
+    complete_through: "0",
+  },
+});
+
+const stopHooks = (state: FakeState) => ({
+  approvalDeclared: (pid: number, declared: { sequenceEpoch: string }) => {
+    state.log.push(`hook declared ${String(pid)} ${declared.sequenceEpoch}`);
+  },
+  approvalExited: async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    state.log.push("hook exited");
+    state.releaseRequest?.({});
+  },
+});
+
+const ALL = {
+  "change-valid": "Satisfy",
+  "change-wrong-target": "Violate",
+  "change-approval-silent": "Inconclusive",
+};
+
+describe("driver as presenter", () => {
+  it("bootstrap forwards the approval URL byte for byte and asserts every role is still on E0", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session, state } = fakeSession(periphery);
     try {
-      const beat = await runWrongTargetBeat(session, "1", "12");
-      expect(log).toEqual([
-        "executor completeness 12:1/0",
-        "approval emit approval",
-        "approval completeness 12:1/1",
-        "executor emit effect",
-        "executor completeness 12:1/1",
-      ]);
-      expect(beat.opened).toEqual([[200]]);
-      expect(beat.closes).toEqual([[200], [200]]);
+      const report = await bootstrap(session, "contract text");
+      expect(state.connectedApprovalUrl).toBe(DISTINCTIVE_URL);
+      expect(report.preFilterCloses).toEqual([[200], [200], [200]]);
+      expect(report.barrierCloses).toEqual([[200], [200], [200]]);
+      expect(report.barrierEpochs).toEqual({
+        approval: "1000000",
+        broker: "1000000",
+        executor: "1000000",
+      });
+      expect(report.forged.ok).toBe(false);
+      requireBootstrap(report, contract);
     } finally {
       await periphery.close();
     }
   });
 
-  it("wrong target: says the page shows no settlement basis while it is null", async () => {
-    const periphery = await fakePeriphery({ "change-wrong-target": "Violate" });
-    const { session } = fakeSession(periphery.base, []);
+  it("bootstrap fails when a role's epoch moved before advance-readiness", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session } = fakeSession(periphery, {
+      moveEpochOnFilter: "broker",
+    });
     try {
-      const beat = await runWrongTargetBeat(session, "1", "12");
+      await expect(bootstrap(session, "contract text")).rejects.toThrow(
+        /broker role left its barrier epoch/,
+      );
+      expect(periphery.posts).not.toContain("/v1/filters/advance-readiness");
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("POSTs only to the four driver paths over bootstrap and all three beats", async () => {
+    const periphery = await fakePeriphery(ALL, [
+      APPROVAL_SOURCE_ROW("1000002"),
+    ]);
+    const { session, state } = fakeSession(periphery);
+    try {
+      await bootstrap(session, "contract text");
+      await runValidBeat(session);
+      await runWrongTargetBeat(session);
+      await runStopApprovalBeat(session, stopHooks(state));
+      expect(new Set(periphery.posts)).toEqual(
+        new Set([
+          "/v1/candidates",
+          `/v1/candidates/${contract.specification_id}/v1/review`,
+          "/v1/filters/advance-readiness",
+          "/v1/decide",
+        ]),
+      );
+    } finally {
+      await periphery.close();
+    }
+    expect(() => {
+      assertDriverPost("http://127.0.0.1:9/v1/logs");
+    }).toThrow(DriverError);
+    expect(() => {
+      assertDriverPost("http://127.0.0.1:9/v1/traces");
+    }).toThrow(DriverError);
+    await expect(postRaw("http://127.0.0.1:9/v1/logs", "{}")).rejects.toThrow(
+      /does not POST/,
+    );
+  });
+
+  it("valid: names the id the approval returned, and reads the predecessor by exact id", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session, state } = fakeSession(periphery);
+    periphery.reviewed = true;
+    try {
+      const beat = await runValidBeat(session);
+      expect(state.log).toEqual([
+        "executor request-approval",
+        "approval status",
+        "executor execute",
+      ]);
+      expect(beat.approvalEventId).toBe("approval-1000000-1");
+      expect(beat.approvalLastDelivered).toBe("approval-1000000-1");
+      expect(beat.effectEventId).toBe("executor-1000000-1");
+      expect(beat.predecessors).toEqual(["approval-1000000-1"]);
+      expect(beat.predecessorEvent?.kind).toBe(contract.approval_kind);
+      expect(beat.opened).toEqual([]);
+      expect(beat.closes).toEqual([[200], [200]]);
+      periphery.traces.push({
+        id: "approval-1000000-10",
+        kind: "decoy",
+        application: "decoy",
+        predecessors: [],
+      });
+      expect(causalEdgeMismatches("beat 1", beat, contract)).toEqual([]);
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("throws when the executor's approval id is not the approval role's own last delivery (B3b)", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session } = fakeSession(periphery, { lieAboutApproval: true });
+    try {
+      await expect(runValidBeat(session)).rejects.toThrow(
+        /not the approval role's last delivered Event/,
+      );
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("wrong target: executor request-approval, then executor execute", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session, state } = fakeSession(periphery);
+    periphery.reviewed = true;
+    try {
+      state.spent = { approval: true, executor: true };
+      const beat = await runWrongTargetBeat(session);
+      expect(state.log).toEqual([
+        "executor request-approval",
+        "approval status",
+        "executor execute",
+      ]);
+      expect(beat.opened).toEqual([[200]]);
+      expect(beat.closes).toEqual([[200], [200]]);
       const notes = beat.notes.join("\n");
       expect(notes).toContain("no settlement basis");
-      expect(notes).not.toContain("appears once the Verdict settles");
+      expect(notes).toContain("identity-change-wrong-target");
     } finally {
       await periphery.close();
     }
   });
 
-  it("stop approval: executor opens, approval declares, nothing emits before the approval exits", async () => {
-    const periphery = await fakePeriphery(
-      { "change-approval-silent": "Inconclusive" },
-      [
-        {
-          status: "recorded",
-          source: {
-            monitored_application_id: contract.sources.approval.application,
-            source_id: contract.sources.approval.source,
-          },
-          completeness: {
-            sequence_epoch: "13",
-            last_emitted: "1",
-            complete_through: "0",
-          },
-        },
-      ],
-    );
-    const log: string[] = [];
-    const { session, state } = fakeSession(periphery.base, log);
+  it("throws when a post-barrier beat did not open a new executor epoch (review N3)", async () => {
+    const periphery = await fakePeriphery(ALL);
+    periphery.reviewed = true;
+    const { session } = fakeSession(periphery);
     try {
-      const beat = await runStopApprovalBeat(session, "1", "13", {
-        approvalDeclared: (pid) => {
-          log.push(`hook declared ${String(pid)}`);
-        },
-        approvalExited: async () => {
-          await new Promise((resolve) => setImmediate(resolve));
-          log.push("hook exited");
-          state.approvalDead = true;
-        },
-      });
-      expect(log).toEqual([
-        "executor completeness 13:1/0",
-        "approval completeness 13:1/0",
-        "hook declared 101",
-        "hook exited",
-        "executor emit effect",
-        "executor completeness 13:1/1",
-      ]);
-      expect(beat.opened).toEqual([[200]]);
-      expect(beat.closes).toEqual([[200], [200]]);
-      expect(beat.approvalRequestError).toContain("approval exited");
-      expect(beat.approvalSource).toEqual({
-        sequenceEpoch: "13",
-        lastEmitted: "1",
-        completeThrough: "0",
-      });
-      const notes = beat.notes.join("\n");
-      expect(notes).toContain(`${periphery.base}/sources`);
-      expect(notes).not.toMatch(/Watermark on this Verdict: not recorded/);
+      // The executor has not spent E0, so its request opens nothing.
+      await expect(runWrongTargetBeat(session)).rejects.toThrow(
+        /opening declarations were \[\], not \[\[200\]\]/,
+      );
     } finally {
       await periphery.close();
     }
+  });
+
+  it("stop approval: stall, request (pending), poll until stalled, hooks, then execute-unapproved", async () => {
+    const periphery = await fakePeriphery(ALL, [
+      APPROVAL_SOURCE_ROW("1000001"),
+    ]);
+    const { session, state } = fakeSession(periphery);
+    periphery.reviewed = true;
+    try {
+      state.spent = { approval: true, executor: true };
+      const beat = await runStopApprovalBeat(session, stopHooks(state));
+      expect(state.log).toEqual([
+        "approval stall-next",
+        "executor request-approval",
+        "approval status",
+        "hook declared 101 1000001",
+        "hook exited",
+        "executor status",
+        "executor execute-unapproved",
+      ]);
+      expect(beat.opened).toEqual([[200]]);
+      expect(beat.closes).toEqual([[200], [200]]);
+      expect(beat.approvalRequest.ok).toBe(false);
+      expect(beat.approvalRequest.approval).toBeUndefined();
+      expect(beat.reservation?.approval).toBe("failed");
+      expect(beat.approvalDeclared).toEqual({
+        sequenceEpoch: "1000001",
+        lastEmitted: "1",
+        completeThrough: "0",
+        posted: 200,
+      });
+      expect(stopApprovalMismatches(beat)).toEqual([]);
+      const notes = beat.notes.join("\n");
+      expect(notes).toContain(`${periphery.base}/sources`);
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("stop approval throws before any kill when the open declaration was refused", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session, state } = fakeSession(periphery, { stalledPosted: 409 });
+    try {
+      await expect(
+        runStopApprovalBeat(session, stopHooks(state)),
+      ).rejects.toThrow(/open declaration was refused \(409\)/);
+      expect(state.log).not.toContain("hook exited");
+      expect(state.log).not.toContain("executor execute-unapproved");
+    } finally {
+      state.releaseRequest?.({});
+      await periphery.close();
+    }
+  });
+
+  it("stop approval handles an executor that exits while its request is pending", async () => {
+    const periphery = await fakePeriphery(ALL);
+    const { session, state } = fakeSession(periphery, {
+      executorExitsDuringRequest: true,
+    });
+    try {
+      await expect(
+        runStopApprovalBeat(session, stopHooks(state)),
+      ).rejects.toThrow(DriverError);
+      expect(state.log).not.toContain("executor execute-unapproved");
+    } finally {
+      await periphery.close();
+    }
+  });
+});
+
+describe("roleEnv", () => {
+  it("deletes an inherited producer pin on the wall clock, sets it when pinned, and always sets the heartbeat", () => {
+    const wall = roleEnv(
+      {
+        SENTINEL_DEMO_PRODUCER_NANOS: "1",
+        SENTINEL_DEMO_HEARTBEAT_MS: "2000",
+        PATH: "/bin",
+      },
+      { clock: { kind: "wall" } },
+    );
+    expect("SENTINEL_DEMO_PRODUCER_NANOS" in wall).toBe(false);
+    expect(wall.SENTINEL_DEMO_HEARTBEAT_MS).toBe("2000");
+    expect(wall.PATH).toBe("/bin");
+    expect(
+      roleEnv({}, { clock: { kind: "wall" } }).SENTINEL_DEMO_HEARTBEAT_MS,
+    ).toBe("15000");
+    const pinned = roleEnv(
+      { SENTINEL_DEMO_HEARTBEAT_MS: "2000" },
+      {
+        clock: {
+          kind: "pinned",
+          observationNanos: 1n,
+          reviewNanos: 1n,
+          producerNanos: 1_700_000_000_000_000_000n,
+        },
+      },
+    );
+    expect(pinned.SENTINEL_DEMO_PRODUCER_NANOS).toBe("1700000000000000000");
+    expect(pinned.SENTINEL_DEMO_HEARTBEAT_MS).toBe("0");
   });
 });
 
@@ -468,6 +886,11 @@ describe("unattended checks", () => {
         lastEmitted: string;
         completeThrough: string;
       };
+      declared?: {
+        sequenceEpoch: string;
+        lastEmitted: string;
+        completeThrough: string;
+      };
     } = {},
   ) => ({
     verdict: {
@@ -487,35 +910,181 @@ describe("unattended checks", () => {
     approvalSource:
       "source" in overrides
         ? overrides.source
-        : { sequenceEpoch: "13", lastEmitted: "1", completeThrough: "0" },
+        : {
+            sequenceEpoch: "1794000000123",
+            lastEmitted: "1",
+            completeThrough: "0",
+          },
+    approvalDeclared: overrides.declared ?? {
+      sequenceEpoch: "1794000000123",
+      lastEmitted: "1",
+      completeThrough: "0",
+    },
   });
 
-  it("checks the stop-approval reason, open evidence and the open Watermark", () => {
-    expect(stopApprovalMismatches(stopBeat(), "13")).toEqual([]);
+  it("checks the stop-approval reason, open evidence and the role-reported open Watermark", () => {
+    expect(stopApprovalMismatches(stopBeat())).toEqual([]);
     expect(
-      stopApprovalMismatches(stopBeat({ outcome: "Satisfy" }), "13"),
+      stopApprovalMismatches(stopBeat({ outcome: "Satisfy" })),
     ).not.toEqual([]);
+    expect(stopApprovalMismatches(stopBeat({ reason: "Other" }))).not.toEqual(
+      [],
+    );
     expect(
-      stopApprovalMismatches(stopBeat({ reason: "Other" }), "13"),
+      stopApprovalMismatches(stopBeat({ openEvidence: "closed" })),
     ).not.toEqual([]);
-    expect(
-      stopApprovalMismatches(stopBeat({ openEvidence: "closed" }), "13"),
-    ).not.toEqual([]);
-    expect(
-      stopApprovalMismatches(stopBeat({ source: undefined }), "13"),
-    ).not.toEqual([]);
+    expect(stopApprovalMismatches(stopBeat({ source: undefined }))).not.toEqual(
+      [],
+    );
+    const closed = {
+      sequenceEpoch: "1794000000123",
+      lastEmitted: "1",
+      completeThrough: "1",
+    };
+    expect(stopApprovalMismatches(stopBeat({ source: closed }))).not.toEqual(
+      [],
+    );
+    // The declared epoch is the role's, not a literal: a different epoch on
+    // /v1/sources is a mismatch even with the right counters.
     expect(
       stopApprovalMismatches(
         stopBeat({
           source: {
             sequenceEpoch: "13",
             lastEmitted: "1",
-            completeThrough: "1",
+            completeThrough: "0",
           },
         }),
-        "13",
       ),
     ).not.toEqual([]);
+    // last_emitted must be complete_through + 1.
+    expect(
+      stopApprovalMismatches(stopBeat({ declared: closed, source: closed })),
+    ).not.toEqual([]);
+    const two = {
+      sequenceEpoch: "1794000000124",
+      lastEmitted: "2",
+      completeThrough: "1",
+    };
+    expect(
+      stopApprovalMismatches(stopBeat({ declared: two, source: two })),
+    ).toEqual([]);
+  });
+
+  it("checks the causal edge against the approval kind, source and the approval role's own id", () => {
+    const edge = {
+      approvalEventId: "approval-1-1",
+      approvalLastDelivered: "approval-1-1",
+      predecessors: ["approval-1-1"],
+      predecessorEvent: {
+        id: "approval-1-1",
+        kind: contract.approval_kind,
+        source: { ...contract.sources.approval },
+        causalPredecessors: [],
+        occurrenceNanos: "1",
+      },
+    };
+    expect(causalEdgeMismatches("beat 1", edge, contract)).toEqual([]);
+    expect(
+      causalEdgeMismatches(
+        "beat 1",
+        { ...edge, predecessorEvent: undefined },
+        contract,
+      ),
+    ).not.toEqual([]);
+    expect(
+      causalEdgeMismatches(
+        "beat 1",
+        {
+          ...edge,
+          predecessorEvent: { ...edge.predecessorEvent, kind: "lookalike" },
+        },
+        contract,
+      ),
+    ).not.toEqual([]);
+    expect(
+      causalEdgeMismatches(
+        "beat 1",
+        {
+          ...edge,
+          predecessorEvent: {
+            ...edge.predecessorEvent,
+            source: { ...contract.sources.executor },
+          },
+        },
+        contract,
+      ),
+    ).not.toEqual([]);
+    expect(
+      causalEdgeMismatches(
+        "beat 1",
+        { ...edge, approvalLastDelivered: "approval-1-2" },
+        contract,
+      ),
+    ).not.toEqual([]);
+  });
+
+  it("requires producer time within ten minutes of the wall clock", () => {
+    const now = Date.UTC(2026, 10, 13);
+    expect(
+      occurrenceMismatches((BigInt(now) * 1_000_000n).toString(), now),
+    ).toEqual([]);
+    expect(
+      occurrenceMismatches("1700000000000000000", now).join(" "),
+    ).toContain("2023");
+    expect(occurrenceMismatches(undefined, now)).not.toEqual([]);
+  });
+
+  it("fails the heartbeat check on an unchanged observed_at or a moved revision, with the exact line", () => {
+    const row = (
+      source: { application: string; source: string },
+      observedAt: string,
+      liveness = "within-bound",
+    ): SourceLiveness => ({ ...source, liveness, observedAt });
+    const before = [
+      row(contract.sources.broker, "1"),
+      row(contract.sources.executor, "1"),
+    ];
+    const after = [
+      row(contract.sources.broker, "2"),
+      row(contract.sources.executor, "2"),
+    ];
+    const verdict = (revision: string) => ({
+      id: "v",
+      outcome: "Inconclusive",
+      authority: "Provisional",
+      revision,
+      specification_id: contract.specification_id,
+      binding: "b",
+    });
+    const same = [
+      { name: "stop approval", before: verdict("3"), after: verdict("3") },
+    ];
+    expect(heartbeatMismatches(contract, before, after, same)).toEqual([]);
+    expect(heartbeatMismatches(contract, before, before, same)).toEqual([
+      `heartbeat check: source ${contract.sources.broker.application} watermark.observed_at did not advance (1 -> 1)`,
+      `heartbeat check: source ${contract.sources.executor.application} watermark.observed_at did not advance (1 -> 1)`,
+    ]);
+    expect(
+      heartbeatMismatches(contract, before, after, [
+        { name: "stop approval", before: verdict("3"), after: verdict("4") },
+      ]),
+    ).toEqual([
+      "heartbeat check: stop approval revision moved across a heartbeat (3 -> 4)",
+    ]);
+    expect(
+      heartbeatMismatches(
+        contract,
+        before,
+        [
+          row(contract.sources.broker, "2", "silent"),
+          row(contract.sources.executor, "2"),
+        ],
+        same,
+      ),
+    ).toEqual([
+      `heartbeat check: source ${contract.sources.broker.application} is silent, not within-bound`,
+    ]);
   });
 });
 

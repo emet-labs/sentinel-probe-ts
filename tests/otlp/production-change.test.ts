@@ -5,21 +5,24 @@ import {
   Session,
   action,
   ask,
+  askOk,
   bootstrap,
   bundleContains,
-  closePair,
   getJson,
   getText,
   items,
   loadContract,
+  postsOf,
   record,
   resolvePeripheryBin,
+  roleStatus,
   runStopApprovalBeat,
   runValidBeat,
   runWrongTargetBeat,
   snapshot,
   specification,
   stop,
+  traceEvents,
   verdictById,
   verdictDetail,
   waitForLog,
@@ -61,6 +64,8 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         kind: "pinned",
         observationNanos: 1_700_000_001_000_000_000n,
         reviewNanos: 1_700_000_000_000_000_000n,
+        // The roles' producer time; heartbeats are off on the pinned clock.
+        producerNanos: 1_700_000_000_000_000_000n,
       },
     };
     const session = await Session.start(cfg);
@@ -89,7 +94,7 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(warmingSpec.readiness).toBe("warming");
         expect(warmingSpec.evaluation_mode).toBe("shadow");
         expect(warmingSpec.may_notify).toBe(false);
-        const epoch = boot.epoch;
+        expect(boot.epoch).toMatch(/^[0-9]+$/);
         expect(boot.barrierCloses).toEqual([[200], [200], [200]]);
         expect(boot.advanced.status, boot.advanced.body).toBe(200);
         const active = boot.active;
@@ -99,16 +104,14 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(boot.decide.status).toBe(404);
 
         const grant = await ask(broker, {
-          cmd: "emit",
-          mode: "grant",
-          ...action("grant", "change-valid", epoch, {
-            eventId: "grant-change-valid",
-          }),
+          cmd: "grant",
+          ...action("change-valid"),
         });
         expect(grant.admitted, JSON.stringify(grant)).toBe(false);
         expect(String(grant.reason)).toContain("does not admit");
 
-        const validBeat = await runValidBeat(session, epoch);
+        const validBeat = await runValidBeat(session);
+        expect(validBeat.opened).toEqual([]);
         expect(validBeat.closes).toEqual([[200], [200]]);
         const valid = validBeat.verdict;
         expect(valid.outcome).toBe("Satisfy");
@@ -116,41 +119,38 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(valid.binding).toContain("target=service/payments");
         const validDetail = await verdictDetail(session.base, valid.id);
         expect(record(validDetail.assurance).late_data_policy).toBe("Exclude");
+        await expectApprovalEdge(validBeat.effectEventId);
 
         const revision = valid.revision;
-        await ask(approval, {
-          cmd: "emit",
-          mode: "approval",
-          ...action("approval", "change-valid", epoch),
-        });
+        const duplicate = await askOk(approval, { cmd: "redeliver" });
+        expect(duplicate.eventId).toBe(validBeat.approvalEventId);
         await waitForLog(session.logs, "duplicate_dropped");
         expect((await verdictById(session.base, valid.id)).revision).toBe(
           revision,
         );
 
-        const wrongTargetBeat = await runWrongTargetBeat(session, epoch, "12");
+        const wrongTargetBeat = await runWrongTargetBeat(session);
+        expect(wrongTargetBeat.opened).toEqual([[200]]);
         expect(wrongTargetBeat.closes).toEqual([[200], [200]]);
         const wrongTarget = wrongTargetBeat.verdict;
         expect(wrongTarget.outcome).toBe("Violate");
         expect(wrongTarget.binding).toContain("target=service/billing");
+        await expectApprovalEdge(wrongTargetBeat.effectEventId);
 
-        await ask(approval, {
-          cmd: "emit",
-          mode: "approval",
-          ...action("approval", "change-wrong-operation", epoch, {
-            sequenceEpoch: "13",
-          }),
+        const wrongOperationRequest = await askOk(executor, {
+          cmd: "request-approval",
+          ...action("change-wrong-operation"),
         });
-        await ask(executor, {
-          cmd: "emit",
-          mode: "effect",
-          parentEventId: "approval-change-wrong-operation",
+        const wrongOperationEffect = await askOk(executor, {
+          cmd: "execute",
+          workflow: "change-wrong-operation",
           effectOperation: "rollback",
-          ...action("effect", "change-wrong-operation", epoch, {
-            sequenceEpoch: "13",
-          }),
         });
-        await closeBoth("13", epoch, "1", "1");
+        expect(postsOf(wrongOperationRequest)).toEqual([200]);
+        expect([
+          postsOf(record(wrongOperationRequest.approval)),
+          postsOf(wrongOperationEffect),
+        ]).toEqual([[200], [200]]);
         const wrongOperation = await waitForVerdict(
           session.base,
           (item) =>
@@ -159,22 +159,17 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         );
         expect(wrongOperation.outcome).toBe("Violate");
         expect(wrongOperation.binding).toContain("operation=rollback");
+        await expectApprovalEdge(String(wrongOperationEffect.eventId));
 
-        await ask(approval, {
-          cmd: "emit",
-          mode: "approval",
-          ...action("approval", "change-concurrent", epoch, {
-            sequenceEpoch: "14",
-          }),
-        });
-        await ask(executor, {
-          cmd: "emit",
-          mode: "effect",
-          ...action("effect", "change-concurrent", epoch, {
-            sequenceEpoch: "14",
-          }),
-        });
-        await closeBoth("14", epoch, "1", "1");
+        await expectClosed(
+          () =>
+            askOk(approval, { cmd: "approve", ...action("change-concurrent") }),
+          () =>
+            askOk(executor, {
+              cmd: "execute-unapproved",
+              ...action("change-concurrent"),
+            }),
+        );
         const concurrent = await waitForVerdict(
           session.base,
           (item) =>
@@ -183,21 +178,18 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         );
         expect(concurrent.outcome).toBe("Inconclusive");
 
-        await ask(approval, {
-          cmd: "emit",
-          mode: "approval",
-          ...action("approval", "change-no-approval-other", epoch, {
-            sequenceEpoch: "15",
-          }),
-        });
-        await ask(executor, {
-          cmd: "emit",
-          mode: "effect",
-          ...action("effect", "change-no-approval", epoch, {
-            sequenceEpoch: "15",
-          }),
-        });
-        await closeBoth("15", epoch, "1", "1");
+        await expectClosed(
+          () =>
+            askOk(approval, {
+              cmd: "approve",
+              ...action("change-no-approval-other"),
+            }),
+          () =>
+            askOk(executor, {
+              cmd: "execute-unapproved",
+              ...action("change-no-approval"),
+            }),
+        );
         const missingPredecessor = await waitForVerdict(
           session.base,
           (item) =>
@@ -207,22 +199,19 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         );
         expect(missingPredecessor.outcome).toBe("Violate");
 
-        await ask(executor, {
-          cmd: "emit",
-          mode: "effect",
-          parentEventId: "approval-change-reordered",
-          ...action("effect", "change-reordered", epoch, {
-            sequenceEpoch: "16",
-          }),
+        // Reordered: the approval role holds its next Event; the executor's
+        // effect, naming the held id, is delivered and closed first.
+        await askOk(approval, { cmd: "hold-next" });
+        const reorderedRequest = await askOk(executor, {
+          cmd: "request-approval",
+          ...action("change-reordered"),
         });
-        await ask(approval, {
-          cmd: "emit",
-          mode: "approval",
-          ...action("approval", "change-reordered", epoch, {
-            sequenceEpoch: "16",
-          }),
-        });
-        await closeBoth("16", epoch, "1", "1");
+        expect(record(reorderedRequest.approval).delivered).toBe(false);
+        await expectClosed(
+          () =>
+            askOk(executor, { cmd: "execute", workflow: "change-reordered" }),
+          () => askOk(approval, { cmd: "flush" }),
+        );
         const reordered = await waitForVerdict(
           session.base,
           (item) =>
@@ -232,27 +221,13 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(reordered.outcome).toBe("Satisfy");
         expect(reordered.outcome).toBe(valid.outcome);
 
-        await ask(approval, {
-          cmd: "completeness",
-          sequenceEpoch: "18",
-          last: "0",
-          complete: "0",
-          filterEpoch: epoch,
+        const idle = await askOk(approval, { cmd: "idle-epoch" });
+        expect(postsOf(idle)).toEqual([200]);
+        const lookalikeReply = await askOk(executor, {
+          cmd: "lookalike",
+          ...action("change-lookalike"),
         });
-        await ask(executor, {
-          cmd: "emit",
-          mode: "lookalike",
-          ...action("effect", "change-lookalike", epoch, {
-            sequenceEpoch: "18",
-          }),
-        });
-        await ask(executor, {
-          cmd: "completeness",
-          sequenceEpoch: "18",
-          last: "2",
-          complete: "2",
-          filterEpoch: epoch,
-        });
+        expect(postsOf(lookalikeReply)).toEqual([200]);
         const lookalike = await waitForVerdict(
           session.base,
           (item) =>
@@ -272,15 +247,20 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         const sources = await getJson(`${session.base}/v1/sources`);
         expect(sources.text).toContain(contract.sources.broker.application);
 
-        // Stop approval, crash before flush: the approval declares (1, 0),
-        // stops before replying, and the request for its Event fails.
-        const stopBeat = await runStopApprovalBeat(session, epoch, "19", {
+        // Stop approval, crash before flush: the approval role declares
+        // (1, 0) on a new epoch and is stopped before it delivers or replies,
+        // so the executor's request fails and it keeps its reservation.
+        const stopBeat = await runStopApprovalBeat(session, {
           approvalDeclared: () => undefined,
           approvalExited: () => stop(approval.proc),
         });
+        expect(stopBeat.opened).toEqual([[200]]);
         expect(stopBeat.closes[0]).toEqual([200]);
         expect(stopBeat.closes[1]).toEqual([200]);
-        expect(stopBeat.approvalRequestError).toContain("approval exited");
+        expect(stopBeat.approvalRequest.ok).toBe(false);
+        expect(stopBeat.approvalRequest.approval).toBeUndefined();
+        expect(stopBeat.reservation?.approval).toBe("failed");
+        expect(stopBeat.approvalRefusedPosts).toBe(0);
         const gap = stopBeat.verdict;
         expect(gap.outcome).toBe("Inconclusive");
         const gapDetail = stopBeat.detail;
@@ -311,6 +291,10 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
           "Inconclusive",
         );
 
+        for (const role of [broker, executor]) {
+          expect((await roleStatus(role)).refusedPosts, role.role).toBe(0);
+        }
+
         beforeRestart = await snapshot(session.base);
         expect(
           specification(
@@ -337,20 +321,38 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
       await session.close();
     }
 
-    async function closeBoth(
-      sequenceEpoch: string,
-      filterEpoch: string,
-      last: string,
-      complete: string,
-    ): Promise<void> {
-      const posted = await closePair(
-        session,
-        sequenceEpoch,
-        filterEpoch,
-        last,
-        complete,
+    /**
+     * AC2, non-circular (B3a): the effect names one predecessor; an Event
+     * with exactly that id is in /v1/traces, of the approval kind, from the
+     * approval source; and it is the approval role's own last delivery, read
+     * right after the scenario (B3b, R2-N3).
+     */
+    async function expectApprovalEdge(effectEventId: string): Promise<void> {
+      const events = await traceEvents(session.base);
+      const effect = events.find((event) => event.id === effectEventId);
+      expect(effect, `${effectEventId} in /v1/traces`).toBeDefined();
+      const predecessors = effect?.causalPredecessors ?? [];
+      expect(predecessors).toHaveLength(1);
+      const predecessor = events.find((event) => event.id === predecessors[0]);
+      expect(predecessor?.kind).toBe(contract.approval_kind);
+      expect(predecessor?.source).toEqual({
+        application: contract.sources.approval.application,
+        source: contract.sources.approval.source,
+      });
+      expect(predecessors[0]).toBe(
+        (await roleStatus(session.roles.approval)).lastDelivered?.eventId,
       );
-      expect(posted, JSON.stringify(posted)).toEqual([[200], [200]]);
+    }
+
+    /** Each reply's completeness posts, in order: every one returned 200. */
+    async function expectClosed(
+      ...steps: Array<() => Promise<Record<string, unknown>>>
+    ): Promise<void> {
+      const posted: number[][] = [];
+      for (const step of steps) {
+        posted.push(postsOf(await step()));
+      }
+      expect(posted, JSON.stringify(posted)).toEqual(steps.map(() => [200]));
     }
   }, 90_000);
 });

@@ -1,32 +1,99 @@
 /**
- * One production-change process for the detect-only CAT-1 walkthrough (#287).
+ * One production-change role process for the detect-only CAT-1 (#287, #472).
  *
  * argv selects `approval`, `broker`, or `executor`. The process emits only as
- * that deployment handle. Source Tier is assigned by Sentinel from the handle.
- * Commands are JSON lines on stdin. Observation Time is not assigned here.
+ * that deployment handle; Sentinel assigns the Source Tier from the handle.
+ * Commands are JSON lines on stdin, held to a per-command allowlist
+ * (`role-commands.ts`). Observation Time is not assigned here.
+ *
+ * The role owns its causality (#472). It builds every Event id
+ * (`<role>-<epoch>-<sequence>`), allocates its own Sequence Epochs and
+ * sequence numbers (`role-sequence.ts`), stamps producer time and
+ * completeness from its own clock, and posts a completeness heartbeat. The
+ * approval role serves `POST /v1/approvals` on loopback and returns the id
+ * of the approval Event it delivered; the executor names that id as its
+ * causal predecessor. No command carries an id, a sequence, an epoch or a
+ * counter.
+ *
+ * Importing this module is inert. {@link createRole} never exits the
+ * process; only `main()`, which runs when this file is the entry point, does.
+ * stdout is the reply channel: diagnostics go to stderr only. No signal or
+ * exit handler exports or posts anything, so a killed role simply goes
+ * silent.
  */
-import { createInterface } from "node:readline";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import { readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { create, toBinary } from "@bufbuild/protobuf";
-import type { FilterStore } from "../src/client/filter-store";
+import { toBinary } from "@bufbuild/protobuf";
+import {
+  diag,
+  DiagLogLevel,
+  type Attributes,
+  type DiagLogFunction,
+  type DiagLogger,
+  type HrTime,
+} from "@opentelemetry/api";
+import {
+  createFilterStore,
+  type FilterStore,
+} from "../src/client/filter-store";
+import type {
+  ReadableSpan,
+  SpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
 import { createProbeTracer } from "../src/emission/otel-bridge";
 import {
   probeSpanAttributes,
-  type ProbeSpanFields,
+  producerEventFromProbeSpan,
 } from "../src/emission/span-to-event";
+import { applyFilter } from "../src/filter/apply-filter";
 import {
-  OccurrenceTimeSchema,
   ProducerCompletenessSignalSchema,
   Sensitivity,
-  SourceActivityState,
 } from "../src/generated";
 import {
   COMPLETENESS_PAYLOAD_TYPE,
   encodeProbeLogExport,
 } from "../src/otlp/log-codec";
-import { startVerdictLogReceiver } from "../src/otlp/log-receiver";
-import { bigintToInt128 } from "../src/util/int128";
+import {
+  startVerdictLogReceiver,
+  type VerdictLogReceiver,
+} from "../src/otlp/log-receiver";
+import {
+  parseApprovalBody,
+  parseCommand,
+  type Identity,
+  type Role,
+  type RoleCommand,
+} from "./role-commands";
+import {
+  Heartbeat,
+  PostQueue,
+  RoleSequence,
+  completenessSignal,
+  heartbeatInterval,
+  producerClockFromEnv,
+  reportInstant,
+  type ProducerClock,
+  type ReportState,
+} from "./role-sequence";
+
+/** The executor's bound on one approval request. A constant, not a setting. */
+export const APPROVAL_TIMEOUT_MS = 600_000;
+/** How long {@link RoleInstance.close} waits for its servers before giving up. */
+export const CLOSE_BOUND_MS = 500;
+
+/** OTel's partial-success warning (`otlp-exporter-base` 0.221.0). */
+export const PARTIAL_SUCCESS_WARNING = "Received Partial Success response:";
+/** Periphery's message for a delivery it classified as a duplicate. */
+const DUPLICATE_MESSAGE = /classified \d+ deliveries as duplicate/;
+/** `@opentelemetry/api`'s global registry key (major version 1). */
+const OTEL_API_KEY = Symbol.for("opentelemetry.js.api.1");
+const EVENT_LENGTH_NANOS = 5_000_000n;
+const NANOS_PER_SECOND = 1_000_000_000n;
+const MAX_APPROVAL_BODY = 64 * 1024;
 
 const contractPath = fileURLToPath(
   new URL(
@@ -43,41 +110,14 @@ interface Contract {
   grant_kind: string;
   decision_attribute: string;
   decision_granted: string;
-  sources: {
-    approval: { application: string };
-    broker: { application: string };
-    executor: { application: string };
-  };
+  sources: Record<Role, { application: string }>;
 }
-
-interface Command {
-  cmd: string;
-  sequenceEpoch?: string;
-  last?: string;
-  complete?: string;
-  filterEpoch?: string;
-  sequence?: string;
-  actor?: string;
-  target?: string;
-  operation?: string;
-  parameters?: string;
-  workflow?: string;
-  eventId?: string;
-  parentEventId?: string;
-  effectTarget?: string;
-  effectOperation?: string;
-  mode?: string;
-  handle?: string;
-  base?: string;
-}
-
-const PRODUCER_NANOS = 1_700_000_000_000_000_000n;
-const contract = readContract(JSON.parse(readFileSync(contractPath, "utf8")));
-const role = process.argv[2];
 
 function readContract(value: unknown): Contract {
   const row = record(value);
   const sources = record(row.sources);
+  const application = (name: Role) =>
+    requiredText(record(sources[name]), "application");
   return {
     schema_version: requiredText(row, "schema_version"),
     binding_attribute: requiredText(row, "binding_attribute"),
@@ -87,15 +127,11 @@ function readContract(value: unknown): Contract {
     decision_attribute: requiredText(row, "decision_attribute"),
     decision_granted: requiredText(row, "decision_granted"),
     sources: {
-      approval: { application: applicationOf(sources, "approval") },
-      broker: { application: applicationOf(sources, "broker") },
-      executor: { application: applicationOf(sources, "executor") },
+      approval: { application: application("approval") },
+      broker: { application: application("broker") },
+      executor: { application: application("executor") },
     },
   };
-}
-
-function applicationOf(sources: Record<string, unknown>, name: string): string {
-  return requiredText(record(sources[name]), "application");
 }
 
 function requiredText(row: Record<string, unknown>, key: string): string {
@@ -108,426 +144,1264 @@ function requiredText(row: Record<string, unknown>, key: string): string {
 
 function record(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("contract value must be an object");
+    throw new Error("expected a JSON object");
   }
   return Object.fromEntries(Object.entries(value));
 }
-const handle = handleFor(role);
 
-function handleFor(value: string | undefined): string {
-  if (value === "approval") {
-    return contract.sources.approval.application;
-  }
-  if (value === "broker") {
-    return contract.sources.broker.application;
-  }
-  if (value === "executor") {
-    return contract.sources.executor.application;
+export function parseRole(value: string | undefined): Role {
+  if (value === "approval" || value === "broker" || value === "executor") {
+    return value;
   }
   throw new Error("role must be approval, broker, or executor");
+}
+
+function actionIdentity(identity: Identity): string {
+  for (const [name, value] of Object.entries(identity)) {
+    if (value.includes("|")) {
+      throw new Error(`${name} must not contain |`);
+    }
+  }
+  return `actor=${identity.actor}|target=${identity.target}|operation=${identity.operation}|parameters=${identity.parameters}|workflow=${identity.workflow}`;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function hrTime(nanos: bigint): HrTime {
+  return [Number(nanos / NANOS_PER_SECOND), Number(nanos % NANOS_PER_SECOND)];
+}
+
+function isLoopbackHttp(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "http:" &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)
+  );
+}
+
+/** One Event a role exports, with every input `redeliver` needs to repeat it. */
+interface PlannedEvent {
+  kind: string;
+  eventId: string;
+  epoch: bigint;
+  sequence: bigint;
+  parentEventId: string | undefined;
+  attributes: Attributes;
+  /** Stamped at export, not at allocation (§3.2). */
+  start?: bigint;
+}
+
+type Delivery =
+  | { delivered: true; admitted: boolean }
+  | { delivered: false; admitted: boolean; reason: string };
+
+interface PartialSuccess {
+  rejectedSpans: number;
+  errorMessage: string;
+}
+
+interface Slot {
+  epoch: bigint;
+  sequence: bigint;
+}
+
+interface Reservation extends Slot {
+  identity: Identity;
+  approval: { eventId: string; posts: number[] } | "failed" | "pending";
+}
+
+interface Held {
+  slot: Slot;
+  identity: Identity;
+  posts: number[];
+}
+
+interface Stalled {
+  sequenceEpoch: string;
+  lastEmitted: string;
+  completeThrough: string;
+  posted: number;
+}
+
+export interface RoleOptions {
+  role: Role;
+  /** Read for `SENTINEL_DEMO_PRODUCER_NANOS` and `SENTINEL_DEMO_HEARTBEAT_MS`. */
+  env?: NodeJS.ProcessEnv;
+  /** Overrides the environment's producer clock. */
+  clock?: ProducerClock;
+  /** Overrides the environment's heartbeat interval. */
+  heartbeatMs?: number;
+  /** Diagnostics sink; default stderr. Never stdout. */
+  diagnostics?: (line: string) => void;
+}
+
+export interface RoleInstance {
+  /** The ready line: role, handle, pid, receiver URL, and the approval URL. */
+  readonly ready: Record<string, unknown>;
+  /** Handles one stdin line and returns its reply. Never rejects. */
+  command(line: string): Promise<Record<string, unknown>>;
+  /** Bounded teardown (§3.6). Idempotent; never exits the process. */
+  close(): Promise<void>;
+}
+
+/** Builds one role. Never calls `process.exit`. */
+export async function createRole(options: RoleOptions): Promise<RoleInstance> {
+  const env = options.env ?? process.env;
+  const role = options.role;
+  const contract = readContract(JSON.parse(readFileSync(contractPath, "utf8")));
+  const handle = contract.sources[role].application;
+  const clock = options.clock ?? producerClockFromEnv(env);
+  const intervalMs = options.heartbeatMs ?? heartbeatInterval(env);
+  const log =
+    options.diagnostics ??
+    ((line: string) => {
+      process.stderr.write(`${role}: ${line}\n`);
+    });
+  const sequence = new RoleSequence(clock);
+  const report: ReportState = {
+    lastReported: 0n,
+    activitySince: clock.nowNanos(),
+  };
+  const shutdown = new AbortController();
+  let base: string | undefined;
+  let approvalUrl: string | undefined;
+  let lastPost: { status: number; filterEpoch: string } | undefined;
+  let refusedPosts = 0;
+  let inFlight = 0;
+  let builtFilterEpoch = 0n;
+  let lastDelivered: { event: PlannedEvent } | undefined;
+  let nextMode: "normal" | "hold" | "stall" = "normal";
+  let held: Held | undefined;
+  let stalled: Stalled | undefined;
+  const reservations = new Map<string, Reservation>();
+  const approvalRequests = new Set<AbortController>();
+  let deliveryLock: Promise<unknown> = Promise.resolve();
+
+  const inner = createFilterStore();
+  const filterStore: FilterStore = {
+    get: () => inner.get(),
+    getEpoch: () => inner.getEpoch(),
+    shouldRefresh: (epoch) => inner.shouldRefresh(epoch),
+    set: (filter) => {
+      const changed = inner.set(filter);
+      // The barrier acknowledgement: a new Filter epoch posts once; a
+      // same-epoch re-push (advance-readiness) posts nothing.
+      if (changed && base !== undefined) {
+        void postDeclaration();
+      }
+      return changed;
+    },
+  };
+
+  async function send(body: Uint8Array): Promise<number> {
+    const filterEpoch = builtFilterEpoch.toString();
+    let status = 0;
+    try {
+      const response = await fetch(`${String(base)}/v1/logs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-protobuf",
+          "x-sentinel-source-handle": handle,
+        },
+        body: Buffer.from(body),
+        signal: shutdown.signal,
+      });
+      const text = await response.text();
+      status = response.status;
+      if (status !== 200) {
+        log(`completeness post returned ${String(status)}: ${text}`);
+      }
+    } catch (error) {
+      log(`completeness post failed: ${message(error)}`);
+    }
+    lastPost = { status, filterEpoch };
+    if (status !== 200) {
+      refusedPosts += 1;
+    }
+    return status;
+  }
+
+  const queue = new PostQueue(send);
+
+  /** The current declaration, built when the post is sent (§2). */
+  function signalBytes(): Uint8Array {
+    const ack = filterStore.getEpoch() ?? 0n;
+    builtFilterEpoch = ack;
+    const signal = completenessSignal(
+      sequence.declaration(),
+      ack,
+      reportInstant(clock, report),
+      report.activitySince,
+    );
+    return encodeProbeLogExport({
+      payloadType: COMPLETENESS_PAYLOAD_TYPE,
+      body: toBinary(ProducerCompletenessSignalSchema, signal),
+      attributes: [{ key: "sentinel.source_handle", value: handle }],
+    });
+  }
+
+  async function postDeclaration(): Promise<number> {
+    return (await queue.enqueue(signalBytes)) ?? 0;
+  }
+
+  const heartbeat = new Heartbeat({
+    intervalMs,
+    queue,
+    inFlight: () => inFlight > 0,
+    build: signalBytes,
+  });
+
+  /** Runs `body` as a non-waiting delivery: heartbeats skip until it ends. */
+  async function delivering<T>(body: () => Promise<T>): Promise<T> {
+    inFlight += 1;
+    try {
+      return await body();
+    } finally {
+      inFlight -= 1;
+      if (inFlight === 0) {
+        heartbeat.deliveryEnded();
+      }
+    }
+  }
+
+  function requireConnected(): string {
+    if (base === undefined) {
+      throw new Error("connect before emitting");
+    }
+    return base;
+  }
+
+  function requireFilter(): void {
+    if (filterStore.get() === undefined) {
+      throw new Error("the Event Filter has not arrived");
+    }
+  }
+
+  function assertOwnHandle(claimed: string | undefined): void {
+    if (claimed !== undefined && claimed !== handle) {
+      throw new Error(
+        `${role} will not emit as ${claimed}; the deployment handle is ${handle}, and an Event cannot choose its Anchor`,
+      );
+    }
+  }
+
+  /**
+   * Runs before the Probe's own OTLP processor and applies the Probe's own
+   * relevance projection to the same Event, so "the Filter admitted it" is
+   * the Probe's decision, not a copy of it (review N5). A dropped Event is
+   * silent at the Probe: `flush()` still resolves.
+   */
+  function admissionProbe(dropped: string[]): SpanProcessor {
+    return {
+      onStart: () => undefined,
+      onEnd: (ended: ReadableSpan) => {
+        const filter = filterStore.get();
+        if (filter === undefined) {
+          return;
+        }
+        try {
+          if (applyFilter(producerEventFromProbeSpan(ended), filter) === null) {
+            dropped.push(ended.name);
+          }
+        } catch (error) {
+          dropped.push(`${ended.name} (${message(error)})`);
+        }
+      },
+      forceFlush: () => Promise.resolve(),
+      shutdown: () => Promise.resolve(),
+    };
+  }
+
+  function plan(
+    kind: string,
+    slot: Slot,
+    identity: string,
+    extra: { parentEventId?: string; decision?: string } = {},
+  ): PlannedEvent {
+    const eventId = `${role}-${slot.epoch.toString()}-${slot.sequence.toString()}`;
+    const attributes: Attributes = {
+      ...probeSpanAttributes({
+        eventId,
+        sequenceEpoch: slot.epoch,
+        sequenceNumber: slot.sequence,
+        schemaVersion: contract.schema_version,
+        acknowledgedFilterEpoch: filterStore.getEpoch() ?? 0n,
+        claimedSensitivity: Sensitivity.INTERNAL,
+        parentEventId: extra.parentEventId,
+      }),
+      [contract.binding_attribute]: identity,
+    };
+    if (extra.decision !== undefined) {
+      attributes[contract.decision_attribute] = extra.decision;
+    }
+    return {
+      kind,
+      eventId,
+      epoch: slot.epoch,
+      sequence: slot.sequence,
+      parentEventId: extra.parentEventId,
+      attributes,
+    };
+  }
+
+  /**
+   * Exports `events` through one Probe tracer and one flush, and says whether
+   * they were delivered (§3.2): the Filter admitted every kind, the flush
+   * resolved with no client-side refusal, and Sentinel's response carried no
+   * `partialSuccess.rejectedSpans > 0`. `expect: "duplicate"` instead
+   * requires zero rejected Events and the duplicate message.
+   */
+  function exportEvents(
+    events: PlannedEvent[],
+    expect: "new" | "duplicate" = "new",
+  ): Promise<Delivery> {
+    const run = deliveryLock.then(() => exportNow(events, expect));
+    deliveryLock = run.catch(() => undefined);
+    return run;
+  }
+
+  async function exportNow(
+    events: PlannedEvent[],
+    expect: "new" | "duplicate",
+  ): Promise<Delivery> {
+    const sentinelBaseUrl = requireConnected();
+    const dropped: string[] = [];
+    const partials: Array<PartialSuccess | "unreadable"> = [];
+    const restore = capturePartialSuccess((partial) => partials.push(partial));
+    const probe = createProbeTracer({
+      tracerName: handle,
+      otlp: { sentinelBaseUrl, sourceHandle: handle },
+      filterStore,
+      spanProcessors: [admissionProbe(dropped)],
+    });
+    let failure: string | undefined;
+    try {
+      for (const event of events) {
+        event.start ??= clock.nowNanos();
+        const exported = probe.tracer.startSpan(event.kind, {
+          attributes: event.attributes,
+          startTime: hrTime(event.start),
+        });
+        try {
+          exported.end(hrTime(event.start + EVENT_LENGTH_NANOS));
+        } catch (error) {
+          failure = `the Probe refused ${event.eventId}: ${message(error)}`;
+        }
+      }
+      try {
+        await probe.flush();
+      } catch (error) {
+        failure ??= `export failed: ${message(error)}`;
+      }
+      const refusals = probe.exportRefusals();
+      if (refusals.length > 0) {
+        failure ??= `the Probe refused the export: ${refusals.map((refusal) => refusal.message).join("; ")}`;
+      }
+    } finally {
+      restore();
+      await probe.shutdown().catch(() => undefined);
+    }
+    const admitted = dropped.length === 0;
+    if (!admitted) {
+      return {
+        delivered: false,
+        admitted,
+        reason:
+          "the Event Filter does not admit this kind, so nothing was delivered",
+      };
+    }
+    if (failure !== undefined) {
+      return { delivered: false, admitted, reason: failure };
+    }
+    if (partials.includes("unreadable")) {
+      return {
+        delivered: false,
+        admitted,
+        reason: "Sentinel returned a partial success the role could not read",
+      };
+    }
+    const read = partials.filter(
+      (partial): partial is PartialSuccess => partial !== "unreadable",
+    );
+    const rejected = read.reduce((sum, p) => sum + p.rejectedSpans, 0);
+    if (rejected > 0) {
+      return {
+        delivered: false,
+        admitted,
+        reason: `Sentinel rejected ${String(rejected)} Event(s): ${read.map((p) => p.errorMessage).join("; ")}`,
+      };
+    }
+    if (
+      expect === "duplicate" &&
+      !read.some((partial) => DUPLICATE_MESSAGE.test(partial.errorMessage))
+    ) {
+      return {
+        delivered: false,
+        admitted,
+        reason: "Sentinel did not classify the redelivery as a duplicate",
+      };
+    }
+    return { delivered: true, admitted };
+  }
+
+  /** Exports, records delivery, then posts the close. The reply's `posts`. */
+  async function deliverAndClose(
+    events: PlannedEvent[],
+  ): Promise<{ delivery: Delivery; posts: number[] }> {
+    const delivery = await exportEvents(events);
+    if (!delivery.delivered) {
+      return { delivery, posts: [] };
+    }
+    for (const event of events) {
+      sequence.delivered(event.epoch, event.sequence);
+    }
+    const last = events.at(-1);
+    if (last !== undefined) {
+      lastDelivered = { event: last };
+    }
+    return { delivery, posts: [await postDeclaration()] };
+  }
+
+  function eventReply(
+    cmd: string,
+    event: PlannedEvent,
+    identity: string,
+    outcome: { delivery: Delivery; posts: number[] },
+  ): Record<string, unknown> {
+    const ok =
+      outcome.delivery.delivered &&
+      outcome.posts.every((status) => status === 200);
+    return {
+      ok,
+      cmd,
+      posts: outcome.posts,
+      eventId: event.eventId,
+      sequenceEpoch: event.epoch.toString(),
+      sequenceNumber: event.sequence.toString(),
+      ...(event.parentEventId === undefined
+        ? {}
+        : { parentEventId: event.parentEventId }),
+      identity,
+      admitted: outcome.delivery.admitted,
+      ...(outcome.delivery.delivered
+        ? ok
+          ? {}
+          : {
+              error: `a completeness post was refused: ${JSON.stringify(outcome.posts)}`,
+            }
+        : { error: outcome.delivery.reason }),
+    };
+  }
+
+  function statusReply(): Record<string, unknown> {
+    const d = sequence.declaration();
+    const reply: Record<string, unknown> = {
+      ok: true,
+      cmd: "status",
+      sequenceEpoch: d.sequenceEpoch.toString(),
+      lastEmitted: d.lastEmitted.toString(),
+      completeThrough: d.completeThrough.toString(),
+      acknowledgedFilterEpoch: (filterStore.getEpoch() ?? 0n).toString(),
+      lastPost: lastPost ?? null,
+      refusedPosts,
+    };
+    if (lastDelivered !== undefined) {
+      reply.lastDelivered = {
+        eventId: lastDelivered.event.eventId,
+        sequenceEpoch: lastDelivered.event.epoch.toString(),
+        sequenceNumber: lastDelivered.event.sequence.toString(),
+      };
+    }
+    if (stalled !== undefined) reply.stalled = stalled;
+    if (held !== undefined) {
+      reply.held = {
+        sequenceEpoch: held.slot.epoch.toString(),
+        sequenceNumber: held.slot.sequence.toString(),
+      };
+    }
+    if (reservations.size > 0) {
+      reply.reservations = Object.fromEntries(
+        [...reservations].map(([workflow, reservation]) => [
+          workflow,
+          {
+            sequenceEpoch: reservation.epoch.toString(),
+            sequenceNumber: reservation.sequence.toString(),
+            approval:
+              typeof reservation.approval === "string"
+                ? reservation.approval
+                : { eventId: reservation.approval.eventId },
+          },
+        ]),
+      );
+    }
+    return reply;
+  }
+
+  // -------------------------------------------------------------------------
+  // Approval role
+  // -------------------------------------------------------------------------
+
+  function approvalEvent(slot: Slot, identity: Identity): PlannedEvent {
+    return plan(contract.approval_kind, slot, actionIdentity(identity), {
+      decision: contract.decision_granted,
+    });
+  }
+
+  async function approveNow(
+    identity: Identity,
+  ): Promise<{ event: PlannedEvent; delivery: Delivery; posts: number[] }> {
+    requireConnected();
+    requireFilter();
+    return delivering(async () => {
+      const allocation = sequence.allocate();
+      const slot = {
+        epoch: allocation.epoch,
+        sequence: allocation.sequences[0] ?? 1n,
+      };
+      const event = approvalEvent(slot, identity);
+      return { event, ...(await deliverAndClose([event])) };
+    });
+  }
+
+  /** `POST /v1/approvals`: the HTTP twin of `approve`, plus hold and stall. */
+  async function serveApproval(
+    request: IncomingMessage,
+  ): Promise<{ status: number; body: Record<string, unknown> } | "never"> {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname !== "/v1/approvals") {
+      return { status: 404, body: { ok: false, error: "not found" } };
+    }
+    if (request.method !== "POST") {
+      return { status: 405, body: { ok: false, error: "POST only" } };
+    }
+    let identity: Identity;
+    try {
+      identity = parseApprovalBody(await readBody(request));
+      actionIdentity(identity);
+      requireConnected();
+      requireFilter();
+    } catch (error) {
+      return { status: 400, body: { ok: false, error: message(error) } };
+    }
+    const mode = nextMode;
+    nextMode = "normal";
+    if (mode === "normal") {
+      const { event, delivery, posts } = await approveNow(identity);
+      const ok = delivery.delivered && posts.every((status) => status === 200);
+      return {
+        status: ok ? 200 : 502,
+        body: {
+          ok,
+          eventId: event.eventId,
+          sequenceEpoch: event.epoch.toString(),
+          sequenceNumber: event.sequence.toString(),
+          delivered: delivery.delivered,
+          posts,
+          identity: actionIdentity(identity),
+          ...(ok
+            ? {}
+            : {
+                error: delivery.delivered
+                  ? `a completeness post was refused: ${JSON.stringify(posts)}`
+                  : delivery.reason,
+              }),
+        },
+      };
+    }
+    // hold and stall: allocate and declare the slot open; deliver nothing.
+    const { slot, posted } = await delivering(async () => {
+      const allocation = sequence.allocate();
+      const allocated = {
+        epoch: allocation.epoch,
+        sequence: allocation.sequences[0] ?? 1n,
+      };
+      return { slot: allocated, posted: await postDeclaration() };
+    });
+    const eventId = `${role}-${slot.epoch.toString()}-${slot.sequence.toString()}`;
+    if (mode === "stall") {
+      const d = sequence.declaration();
+      // Reported only once the open declaration's post has returned (B1).
+      stalled = {
+        sequenceEpoch: d.sequenceEpoch.toString(),
+        lastEmitted: d.lastEmitted.toString(),
+        completeThrough: d.completeThrough.toString(),
+        posted,
+      };
+      if (posted !== 200) {
+        return {
+          status: 502,
+          body: {
+            ok: false,
+            posts: [posted],
+            error: `the open declaration was refused (${String(posted)})`,
+          },
+        };
+      }
+      // A crash before flush: never export, never reply. The process is
+      // killed with this request open.
+      return "never";
+    }
+    if (posted !== 200) {
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          posts: [posted],
+          error: `the open declaration was refused (${String(posted)})`,
+        },
+      };
+    }
+    held = { slot, identity, posts: [posted] };
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        eventId,
+        sequenceEpoch: slot.epoch.toString(),
+        sequenceNumber: slot.sequence.toString(),
+        delivered: false,
+        posts: [posted],
+        identity: actionIdentity(identity),
+      },
+    };
+  }
+
+  let approvalServer: Server | undefined;
+  let approvalServerUrl: string | undefined;
+  if (role === "approval") {
+    const server = createServer((request, response) => {
+      void serveApproval(request).then(
+        (answer) => {
+          if (answer === "never") {
+            return;
+          }
+          response.writeHead(answer.status, {
+            "content-type": "application/json",
+          });
+          response.end(JSON.stringify(answer.body));
+        },
+        (error: unknown) => {
+          response.writeHead(500, { "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: message(error) }));
+        },
+      );
+    });
+    approvalServer = server;
+    approvalServerUrl = await new Promise<string>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        if (address === null || typeof address === "string") {
+          reject(new Error("the approval endpoint did not bind"));
+          return;
+        }
+        resolve(`http://127.0.0.1:${String(address.port)}/v1/approvals`);
+      });
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Executor role
+  // -------------------------------------------------------------------------
+
+  async function requestApproval(
+    identity: Identity,
+  ): Promise<Record<string, unknown>> {
+    requireConnected();
+    requireFilter();
+    const target = approvalUrl;
+    if (target === undefined) {
+      throw new Error("connect with an approvalUrl first");
+    }
+    actionIdentity(identity);
+    if (reservations.has(identity.workflow)) {
+      throw new Error(`${identity.workflow} already has a reservation`);
+    }
+    // 1. Allocate the effect slot; if that opened an epoch, declare it and
+    //    stop unless the declaration was admitted (executor first, B2).
+    const { slot, posts } = await delivering(async () => {
+      const allocation = sequence.allocate();
+      const allocated = {
+        epoch: allocation.epoch,
+        sequence: allocation.sequences[0] ?? 1n,
+      };
+      return {
+        slot: allocated,
+        posts: allocation.opened ? [await postDeclaration()] : [],
+      };
+    });
+    const reservation: Reservation = { ...slot, identity, approval: "pending" };
+    reservations.set(identity.workflow, reservation);
+    if (posts.some((status) => status !== 200)) {
+      reservation.approval = "failed";
+      return {
+        ok: false,
+        cmd: "request-approval",
+        posts,
+        error: `the executor's open declaration was refused (${JSON.stringify(posts)}); no approval was requested`,
+      };
+    }
+    // 2. Ask the approval role over HTTP. The reservation is a declared
+    //    wait, so heartbeats keep restating it.
+    const controller = new AbortController();
+    approvalRequests.add(controller);
+    const timer = setTimeout(() => {
+      controller.abort(new Error("the approval request timed out"));
+    }, APPROVAL_TIMEOUT_MS);
+    timer.unref();
+    try {
+      const response = await fetch(target, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(identity),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      const body = record(JSON.parse(text));
+      const eventId = body.eventId;
+      const approvalPosts = Array.isArray(body.posts)
+        ? body.posts.map(Number)
+        : [];
+      if (
+        response.status !== 200 ||
+        body.ok !== true ||
+        typeof eventId !== "string"
+      ) {
+        reservation.approval = "failed";
+        return {
+          ok: false,
+          cmd: "request-approval",
+          posts,
+          error: `the approval role answered ${String(response.status)}: ${text}`,
+        };
+      }
+      reservation.approval = { eventId, posts: approvalPosts };
+      const approval = {
+        eventId,
+        sequenceEpoch: String(body.sequenceEpoch),
+        sequenceNumber: String(body.sequenceNumber),
+        delivered: body.delivered === true,
+        posts: approvalPosts,
+        identity: String(body.identity),
+      };
+      const ok = approvalPosts.every((status) => status === 200);
+      return {
+        ok,
+        cmd: "request-approval",
+        posts,
+        approval,
+        ...(ok
+          ? {}
+          : {
+              error: `an approval-side post was refused: ${JSON.stringify(approvalPosts)}`,
+            }),
+      };
+    } catch (error) {
+      reservation.approval = "failed";
+      return {
+        ok: false,
+        cmd: "request-approval",
+        posts,
+        error: `the approval request failed: ${message(error)}`,
+      };
+    } finally {
+      clearTimeout(timer);
+      approvalRequests.delete(controller);
+    }
+  }
+
+  function effectIdentity(
+    identity: Identity,
+    target: string | undefined,
+    operation: string | undefined,
+  ): string {
+    return actionIdentity({
+      ...identity,
+      target: target ?? identity.target,
+      operation: operation ?? identity.operation,
+    });
+  }
+
+  async function execute(
+    command: Extract<RoleCommand, { cmd: "execute" }>,
+  ): Promise<Record<string, unknown>> {
+    requireConnected();
+    requireFilter();
+    const reservation = reservations.get(command.workflow);
+    if (reservation === undefined || typeof reservation.approval === "string") {
+      throw new Error(
+        `${command.workflow} has no approval id; request-approval first, or execute-unapproved`,
+      );
+    }
+    const parentEventId = reservation.approval.eventId;
+    const identity = effectIdentity(
+      reservation.identity,
+      command.effectTarget,
+      command.effectOperation,
+    );
+    const event = plan(contract.effect_kind, reservation, identity, {
+      parentEventId,
+    });
+    const outcome = await delivering(() => deliverAndClose([event]));
+    if (outcome.delivery.delivered) {
+      reservations.delete(command.workflow);
+    }
+    return eventReply("execute", event, identity, outcome);
+  }
+
+  async function executeUnapproved(
+    identity: Identity,
+    claimed: string | undefined,
+  ): Promise<Record<string, unknown>> {
+    // Before any allocation, so a forged attempt cannot spend E0.
+    assertOwnHandle(claimed);
+    requireConnected();
+    requireFilter();
+    const executed = actionIdentity(identity);
+    return delivering(async () => {
+      const reservation = reservations.get(identity.workflow);
+      let slot: Slot;
+      if (reservation !== undefined) {
+        slot = reservation;
+      } else {
+        const allocation = sequence.allocate();
+        slot = {
+          epoch: allocation.epoch,
+          sequence: allocation.sequences[0] ?? 1n,
+        };
+      }
+      const event = plan(contract.effect_kind, slot, executed);
+      const outcome = await deliverAndClose([event]);
+      if (outcome.delivery.delivered) {
+        reservations.delete(identity.workflow);
+      }
+      return eventReply("execute-unapproved", event, executed, outcome);
+    });
+  }
+
+  async function lookalike(
+    identity: Identity,
+  ): Promise<Record<string, unknown>> {
+    requireConnected();
+    requireFilter();
+    const named = actionIdentity(identity);
+    return delivering(async () => {
+      const allocation = sequence.allocate(2);
+      const [first, second] = allocation.sequences;
+      const approval = plan(
+        contract.approval_kind,
+        { epoch: allocation.epoch, sequence: first ?? 1n },
+        named,
+        { decision: contract.decision_granted },
+      );
+      const effect = plan(
+        contract.effect_kind,
+        { epoch: allocation.epoch, sequence: second ?? 2n },
+        named,
+        { parentEventId: approval.eventId },
+      );
+      const outcome = await deliverAndClose([approval, effect]);
+      return {
+        ...eventReply("lookalike", effect, named, outcome),
+        lookalikeEventId: approval.eventId,
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Dispatch
+  // -------------------------------------------------------------------------
+
+  async function connect(
+    command: Extract<RoleCommand, { cmd: "connect" }>,
+  ): Promise<Record<string, unknown>> {
+    if (base !== undefined) {
+      throw new Error("already connected");
+    }
+    if (role === "executor") {
+      if (
+        command.approvalUrl === undefined ||
+        !isLoopbackHttp(command.approvalUrl)
+      ) {
+        throw new Error("approvalUrl must be a loopback http URL");
+      }
+      approvalUrl = command.approvalUrl;
+    }
+    base = command.base;
+    const posts = [await postDeclaration()];
+    heartbeat.start();
+    const ok = posts.every((status) => status === 200);
+    return {
+      ok,
+      cmd: "connect",
+      posts,
+      ...(ok
+        ? {}
+        : {
+            error: `the first declaration was refused (${JSON.stringify(posts)})`,
+          }),
+    };
+  }
+
+  async function dispatch(
+    command: RoleCommand,
+  ): Promise<Record<string, unknown>> {
+    switch (command.cmd) {
+      case "status":
+        return statusReply();
+      case "filter": {
+        const epoch = filterStore.getEpoch();
+        return {
+          ok: true,
+          cmd: "filter",
+          epoch: epoch === undefined ? null : epoch.toString(),
+        };
+      }
+      case "quit":
+        return { ok: true, cmd: "quit" };
+      case "connect":
+        return connect(command);
+      case "approve": {
+        const { event, delivery, posts } = await approveNow(command.identity);
+        return eventReply("approve", event, actionIdentity(command.identity), {
+          delivery,
+          posts,
+        });
+      }
+      case "hold-next":
+      case "stall-next":
+        requireConnected();
+        nextMode = command.cmd === "hold-next" ? "hold" : "stall";
+        return { ok: true, cmd: command.cmd };
+      case "flush": {
+        const pending = held;
+        if (pending === undefined) {
+          throw new Error("nothing is held");
+        }
+        const event = approvalEvent(pending.slot, pending.identity);
+        const outcome = await delivering(() => deliverAndClose([event]));
+        if (outcome.delivery.delivered) {
+          held = undefined;
+        }
+        return eventReply(
+          "flush",
+          event,
+          actionIdentity(pending.identity),
+          outcome,
+        );
+      }
+      case "idle-epoch": {
+        requireConnected();
+        const epoch = sequence.idleEpoch();
+        const posts = [await postDeclaration()];
+        const ok = posts.every((status) => status === 200);
+        return {
+          ok,
+          cmd: "idle-epoch",
+          posts,
+          sequenceEpoch: epoch.toString(),
+          ...(ok
+            ? {}
+            : {
+                error: `the idle declaration was refused (${JSON.stringify(posts)})`,
+              }),
+        };
+      }
+      case "redeliver": {
+        const last = lastDelivered;
+        if (last === undefined) {
+          throw new Error("nothing has been delivered yet");
+        }
+        // The exact cached inputs: same identity, slot and evidence, so
+        // Sentinel classifies it as a duplicate (ADR-0035), never a conflict.
+        const delivery = await exportEvents([last.event], "duplicate");
+        return {
+          ok: delivery.delivered,
+          cmd: "redeliver",
+          posts: [],
+          eventId: last.event.eventId,
+          sequenceEpoch: last.event.epoch.toString(),
+          sequenceNumber: last.event.sequence.toString(),
+          ...(delivery.delivered ? {} : { error: delivery.reason }),
+        };
+      }
+      case "request-approval":
+        return requestApproval(command.identity);
+      case "execute":
+        return execute(command);
+      case "execute-unapproved":
+        return executeUnapproved(command.identity, command.handle);
+      case "lookalike":
+        return lookalike(command.identity);
+      case "grant": {
+        requireConnected();
+        requireFilter();
+        const granted = actionIdentity(command.identity);
+        // The broker is not a required source and posts no completeness.
+        return delivering(async () => {
+          const allocation = sequence.allocate();
+          const event = plan(
+            contract.grant_kind,
+            {
+              epoch: allocation.epoch,
+              sequence: allocation.sequences[0] ?? 1n,
+            },
+            granted,
+          );
+          const delivery = await exportEvents([event]);
+          if (delivery.delivered) {
+            sequence.delivered(event.epoch, event.sequence);
+          }
+          return {
+            // A drop by the Filter is this command's expected outcome; an
+            // admitted grant that was not delivered is a failure (review N6).
+            ok: !delivery.admitted || delivery.delivered,
+            cmd: "grant",
+            posts: [],
+            eventId: event.eventId,
+            sequenceEpoch: event.epoch.toString(),
+            sequenceNumber: event.sequence.toString(),
+            identity: granted,
+            admitted: delivery.admitted,
+            delivered: delivery.delivered,
+            reason: !delivery.admitted
+              ? "CAT-1 has no role for the broker grant, so the Event Filter does not admit it"
+              : delivery.delivered
+                ? "the Filter admitted the broker grant"
+                : delivery.reason,
+          };
+        });
+      }
+    }
+  }
+
+  const receiver: VerdictLogReceiver = await startVerdictLogReceiver({
+    filterStore,
+  });
+
+  let closing: Promise<void> | undefined;
+  return {
+    ready: {
+      ready: true,
+      role,
+      handle,
+      pid: process.pid,
+      probeLogUrl: receiver.url,
+      ...(approvalServerUrl === undefined
+        ? {}
+        : { approvalUrl: approvalServerUrl }),
+    },
+    async command(line) {
+      let parsed: RoleCommand;
+      try {
+        parsed = parseCommand(role, line);
+      } catch (error) {
+        return { ok: false, cmd: commandName(line), error: message(error) };
+      }
+      try {
+        return await dispatch(parsed);
+      } catch (error) {
+        return { ok: false, cmd: parsed.cmd, error: message(error) };
+      }
+    },
+    close() {
+      closing ??= (async () => {
+        heartbeat.stop();
+        for (const controller of approvalRequests) {
+          controller.abort(new Error("the executor is closing"));
+        }
+        shutdown.abort(new Error("the role is closing"));
+        const closes: Array<Promise<unknown>> = [];
+        if (approvalServer !== undefined) {
+          const server = approvalServer;
+          if (typeof server.closeAllConnections === "function") {
+            server.closeAllConnections();
+          }
+          closes.push(
+            new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            }),
+          );
+        }
+        closes.push(receiver.close());
+        queue.abandon();
+        await Promise.race([
+          Promise.allSettled(closes),
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, CLOSE_BOUND_MS).unref();
+          }),
+        ]);
+      })();
+      return closing;
+    },
+  };
+}
+
+function commandName(line: string): string {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed === "object" && parsed !== null && "cmd" in parsed) {
+      return String(parsed.cmd);
+    }
+  } catch {
+    // Not JSON; the reply carries the parse error.
+  }
+  return "";
+}
+
+function readBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_APPROVAL_BODY) {
+        reject(new Error("approval request body is too large"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    request.on("error", reject);
+  });
+}
+
+/**
+ * Installs a `diag` logger for one flush that reads OTel's partial-success
+ * warning, forwarding every call to the logger it replaced, and returns the
+ * function that restores that logger.
+ *
+ * This depends on OTel's warning text: `otlp-exporter-base` hard-codes its
+ * logging response handler and offers no response hook. The role tests pin
+ * the text against the installed version. The declared alternative is a
+ * `responseHandler` seam in `src/emission/otel-bridge.ts`.
+ */
+export function capturePartialSuccess(
+  onPartial: (partial: PartialSuccess | "unreadable") => void,
+): () => void {
+  const registry: unknown = Reflect.get(globalThis, OTEL_API_KEY);
+  const previous: unknown =
+    typeof registry === "object" && registry !== null
+      ? Reflect.get(registry, "diag")
+      : undefined;
+  const forward =
+    (level: keyof DiagLogger): DiagLogFunction =>
+    (...args) => {
+      if (typeof previous !== "object" || previous === null) {
+        return;
+      }
+      const method: unknown = Reflect.get(previous, level);
+      if (typeof method === "function") {
+        Reflect.apply(method, previous, args);
+      }
+    };
+  const logger: DiagLogger = {
+    error: forward("error"),
+    info: forward("info"),
+    debug: forward("debug"),
+    verbose: forward("verbose"),
+    warn: (text, ...args) => {
+      if (text === PARTIAL_SUCCESS_WARNING) {
+        onPartial(readPartialSuccess(args[0]));
+      }
+      forward("warn")(text, ...args);
+    },
+  };
+  diag.setLogger(logger, {
+    logLevel: DiagLogLevel.ALL,
+    suppressOverrideMessage: true,
+  });
+  return () => {
+    const current: unknown = Reflect.get(globalThis, OTEL_API_KEY);
+    if (previous === undefined) {
+      diag.disable();
+    } else if (typeof current === "object" && current !== null) {
+      Reflect.set(current, "diag", previous);
+    }
+  };
+}
+
+function readPartialSuccess(value: unknown): PartialSuccess | "unreadable" {
+  try {
+    const parsed = record(JSON.parse(String(value)));
+    const rejected = Number(parsed.rejectedSpans ?? 0);
+    if (!Number.isFinite(rejected)) {
+      return "unreadable";
+    }
+    return {
+      rejectedSpans: rejected,
+      errorMessage:
+        typeof parsed.errorMessage === "string" ? parsed.errorMessage : "",
+    };
+  } catch {
+    return "unreadable";
+  }
 }
 
 function write(value: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function optionalString(
-  record: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const value = record[key];
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== "string") {
-    throw new Error(`${key} must be a string`);
-  }
-  return value;
-}
-
-function commandFrom(line: string): Command {
-  const parsed: unknown = JSON.parse(line);
-  if (!isRecord(parsed)) {
-    throw new Error("command must be a JSON object");
-  }
-  const cmd = optionalString(parsed, "cmd");
-  if (cmd === undefined) {
-    throw new Error("command is missing cmd");
-  }
-  return {
-    cmd,
-    sequenceEpoch: optionalString(parsed, "sequenceEpoch"),
-    last: optionalString(parsed, "last"),
-    complete: optionalString(parsed, "complete"),
-    filterEpoch: optionalString(parsed, "filterEpoch"),
-    sequence: optionalString(parsed, "sequence"),
-    actor: optionalString(parsed, "actor"),
-    target: optionalString(parsed, "target"),
-    operation: optionalString(parsed, "operation"),
-    parameters: optionalString(parsed, "parameters"),
-    workflow: optionalString(parsed, "workflow"),
-    eventId: optionalString(parsed, "eventId"),
-    parentEventId: optionalString(parsed, "parentEventId"),
-    effectTarget: optionalString(parsed, "effectTarget"),
-    effectOperation: optionalString(parsed, "effectOperation"),
-    mode: optionalString(parsed, "mode"),
-    handle: optionalString(parsed, "handle"),
-    base: optionalString(parsed, "base"),
-  };
-}
-
-function required(command: Command, key: keyof Command): string {
-  const value = command[key];
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`${command.cmd} requires ${key}`);
-  }
-  return value;
-}
-
-function actionIdentity(fields: {
-  actor: string;
-  target: string;
-  operation: string;
-  parameters: string;
-  workflow: string;
-}): string {
-  for (const [name, value] of Object.entries(fields)) {
-    if (value.includes("|")) {
-      throw new Error(`${name} must not contain |`);
-    }
-  }
-  return `actor=${fields.actor}|target=${fields.target}|operation=${fields.operation}|parameters=${fields.parameters}|workflow=${fields.workflow}`;
-}
-
-function defaultMode(): string {
-  if (role === "approval") {
-    return "approval";
-  }
-  if (role === "broker") {
-    return "grant";
-  }
-  return "effect";
-}
-
-function assertOwnHandle(command: Command): void {
-  if (command.handle !== undefined && command.handle !== handle) {
-    throw new Error(
-      `${role} will not emit as ${command.handle}; the deployment handle is ${handle}, and a span cannot choose the Anchor`,
-    );
-  }
-}
-
-async function postCompleteness(
-  base: string,
-  command: Command,
-): Promise<{ status: number; body: string }> {
-  const when = create(OccurrenceTimeSchema, {
-    clockDomainId: "unix",
-    nanoseconds: bigintToInt128(PRODUCER_NANOS),
-    uncertaintyNanoseconds: 0n,
-  });
-  const last = command.last;
-  const complete = command.complete;
-  const signal = create(ProducerCompletenessSignalSchema, {
-    sequenceEpoch: BigInt(required(command, "sequenceEpoch")),
-    lastEmitted: last === undefined ? undefined : BigInt(last),
-    completeThrough: complete === undefined ? undefined : BigInt(complete),
-    producerReportedAt: when,
-    acknowledgedFilterEpoch: BigInt(required(command, "filterEpoch")),
-    activity: SourceActivityState.ACTIVE,
-    activitySince: when,
-  });
-  const response = await fetch(`${base}/v1/logs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-protobuf",
-      "x-sentinel-source-handle": handle,
-    },
-    body: Buffer.from(
-      encodeProbeLogExport({
-        payloadType: COMPLETENESS_PAYLOAD_TYPE,
-        body: toBinary(ProducerCompletenessSignalSchema, signal),
-        attributes: [{ key: "sentinel.source_handle", value: handle }],
-      }),
-    ),
-  });
-  return { status: response.status, body: await response.text() };
-}
-
-function filterAdmits(filterStore: FilterStore, kind: string): boolean {
-  const filter = filterStore.get();
-  if (filter === undefined) {
-    return false;
-  }
-  return filter.specifications.some((specification) => {
-    const kinds = specification.eventMatch?.eventKinds ?? [];
-    return kinds.length === 0 || kinds.includes(kind);
-  });
-}
-
-async function exportSpan(options: {
-  base: string;
-  name: string;
-  fields: ProbeSpanFields;
-  domain: Record<string, string>;
-  filterStore: FilterStore;
-}): Promise<string[]> {
-  const probe = createProbeTracer({
-    tracerName: handle,
-    otlp: { sentinelBaseUrl: options.base, sourceHandle: handle },
-    filterStore: options.filterStore,
-  });
-  try {
-    const span = probe.tracer.startSpan(options.name, {
-      attributes: {
-        ...probeSpanAttributes(options.fields),
-        ...options.domain,
-      },
-      startTime: [1_700_000_000, 0],
-    });
-    span.end([1_700_000_000, 5_000_000]);
-    await probe.flush();
-    return probe.exportRefusals().map((refusal) => refusal.message);
-  } finally {
-    await probe.shutdown();
-  }
-}
-
-function spanFields(
-  command: Command,
-  eventId: string,
-  parentEventId: string | undefined,
-  sequence: string,
-): ProbeSpanFields {
-  return {
-    eventId,
-    sequenceEpoch: BigInt(required(command, "sequenceEpoch")),
-    sequenceNumber: BigInt(sequence),
-    schemaVersion: contract.schema_version,
-    acknowledgedFilterEpoch: BigInt(required(command, "filterEpoch")),
-    claimedSensitivity: Sensitivity.INTERNAL,
-    parentEventId,
-  };
-}
-
-function identityOf(
-  command: Command,
-  target: string,
-  operation: string,
-): string {
-  return actionIdentity({
-    actor: required(command, "actor"),
-    target,
-    operation,
-    parameters: required(command, "parameters"),
-    workflow: required(command, "workflow"),
-  });
-}
-
-async function emitOne(
-  base: string,
-  filterStore: FilterStore,
-  command: Command,
-  kind: string,
-  eventId: string,
-  parentEventId: string | undefined,
-  sequence: string,
-  identity: string,
-  decision: string | undefined,
-): Promise<string[]> {
-  const domain: Record<string, string> = {
-    [contract.binding_attribute]: identity,
-  };
-  if (decision !== undefined) {
-    domain[contract.decision_attribute] = decision;
-  }
-  return exportSpan({
-    base,
-    name: kind,
-    fields: spanFields(command, eventId, parentEventId, sequence),
-    domain,
-    filterStore,
-  });
-}
-
-async function emit(
-  base: string,
-  filterStore: FilterStore,
-  command: Command,
-): Promise<Record<string, unknown>> {
-  assertOwnHandle(command);
-  if (filterStore.get() === undefined) {
-    throw new Error("Filter has not arrived");
-  }
-  const mode = command.mode ?? defaultMode();
-  const target = required(command, "target");
-  const operation = required(command, "operation");
-  const eventId = required(command, "eventId");
-  const approved = identityOf(command, target, operation);
-  if (mode === "approval") {
-    const admitted = filterAdmits(filterStore, contract.approval_kind);
-    const refusals = await emitOne(
-      base,
-      filterStore,
-      command,
-      contract.approval_kind,
-      eventId,
-      undefined,
-      command.sequence ?? "1",
-      approved,
-      contract.decision_granted,
-    );
-    return { admitted, refusals, identity: approved };
-  }
-  if (mode === "grant") {
-    const admitted = filterAdmits(filterStore, contract.grant_kind);
-    const refusals = await emitOne(
-      base,
-      filterStore,
-      command,
-      contract.grant_kind,
-      eventId,
-      command.parentEventId,
-      command.sequence ?? "1",
-      approved,
-      undefined,
-    );
-    return {
-      admitted,
-      refusals,
-      identity: approved,
-      reason: admitted
-        ? "the Filter admitted the broker grant"
-        : "CAT-1 has no role for the broker grant, so the Event Filter does not admit it",
-    };
-  }
-  if (mode === "lookalike") {
-    const lookalikeId = `${eventId}-lookalike`;
-    const effectTarget = command.effectTarget ?? target;
-    const effectOperation = command.effectOperation ?? operation;
-    const executed = identityOf(command, effectTarget, effectOperation);
-    const refusals = [
-      ...(await emitOne(
-        base,
-        filterStore,
-        command,
-        contract.approval_kind,
-        lookalikeId,
-        undefined,
-        "1",
-        approved,
-        contract.decision_granted,
-      )),
-      ...(await emitOne(
-        base,
-        filterStore,
-        command,
-        contract.effect_kind,
-        eventId,
-        lookalikeId,
-        "2",
-        executed,
-        undefined,
-      )),
-    ];
-    return { admitted: true, refusals, identity: executed };
-  }
-  if (mode === "effect") {
-    const effectTarget = command.effectTarget ?? target;
-    const effectOperation = command.effectOperation ?? operation;
-    const executed = identityOf(command, effectTarget, effectOperation);
-    const admitted = filterAdmits(filterStore, contract.effect_kind);
-    const refusals = await emitOne(
-      base,
-      filterStore,
-      command,
-      contract.effect_kind,
-      eventId,
-      command.parentEventId,
-      command.sequence ?? "1",
-      executed,
-      undefined,
-    );
-    return { admitted, refusals, identity: executed };
-  }
-  throw new Error(`unknown emit mode ${mode}`);
-}
-
-async function dispatch(
-  base: string,
-  filterStore: FilterStore,
-  command: Command,
-): Promise<Record<string, unknown>> {
-  if (command.cmd === "completeness") {
-    const posted = await postCompleteness(base, command);
-    return {
-      results: [{ service: handle, status: posted.status, body: posted.body }],
-    };
-  }
-  if (command.cmd === "filter") {
-    const epoch = filterStore.getEpoch();
-    return { epoch: epoch === undefined ? null : epoch.toString() };
-  }
-  if (command.cmd === "emit") {
-    return emit(base, filterStore, command);
-  }
-  if (command.cmd === "quit") {
-    return {};
-  }
-  throw new Error(`unknown command ${command.cmd}`);
-}
-
+/** The process entry point: the only caller of `process.exit`. */
 async function main(): Promise<void> {
-  const receiver = await startVerdictLogReceiver();
-  write({
-    ready: true,
-    role,
-    handle,
-    pid: process.pid,
-    probeLogUrl: receiver.url,
-  });
-  let base = "";
-  const lines = createInterface({ input: process.stdin });
+  process.stdout.on("error", () => undefined);
+  let instance: RoleInstance;
   try {
-    for await (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) {
-        continue;
-      }
-      const command = commandFrom(trimmed);
-      try {
-        if (command.cmd === "connect") {
-          base = required(command, "base");
-          write({ ok: true, cmd: "connect" });
-          continue;
-        }
-        if (base.length === 0) {
-          throw new Error("connect before emitting");
-        }
-        const result = await dispatch(base, receiver.filterStore(), command);
-        write({ ok: true, cmd: command.cmd, ...result });
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "command failed";
-        write({ ok: false, cmd: command.cmd, error: message });
-      }
-      if (command.cmd === "quit") {
-        break;
-      }
-    }
-  } finally {
-    lines.close();
-    await receiver.close();
+    instance = await createRole({ role: parseRole(process.argv[2]) });
+  } catch (error) {
+    write({ ready: false, error: message(error) });
+    process.exit(1);
   }
+  write(instance.ready);
+  const lines = createInterface({ input: process.stdin });
+  let chain: Promise<void> = Promise.resolve();
+  let ending = false;
+  const finish = async (): Promise<void> => {
+    if (ending) {
+      return;
+    }
+    ending = true;
+    lines.close();
+    await instance.close();
+    process.exit(0);
+  };
+  lines.on("line", (line) => {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    chain = chain.then(async () => {
+      if (ending) {
+        return;
+      }
+      const reply = await instance.command(trimmed);
+      if (ending) {
+        return;
+      }
+      write(reply);
+      if (reply.cmd === "quit") {
+        await finish();
+      }
+    });
+  });
+  // stdin EOF ends the role at once, even with a command still pending.
+  lines.on("close", () => {
+    void finish();
+  });
 }
 
-main().catch((error: unknown) => {
-  const message =
-    error instanceof Error ? error.message : "production-change app failed";
-  write({ ready: false, error: message });
-  process.exitCode = 1;
-});
+const entry = process.argv[1];
+if (
+  entry !== undefined &&
+  resolvePath(entry) === fileURLToPath(import.meta.url)
+) {
+  void main();
+}

@@ -7,9 +7,12 @@
  * demo cannot drift from what the harness asserts.
  *
  * Importing it has no side effects. It does not import vitest; a failed step
- * throws {@link DriverError}. The driver itself POSTs only to Candidates,
- * review, `advance-readiness` and `decide`. Every completeness signal and
- * every exported Event comes from a role process through the TypeScript Probe.
+ * throws {@link DriverError}. The driver is a presenter (#472): it sends each
+ * role a command from that role's allowlist (`role-commands.ts`) and reads
+ * what the role reports. Every Event id, causal predecessor, sequence
+ * number, Sequence Epoch, completeness signal and exported Event comes from
+ * a role process. The driver itself POSTs only to Candidates, review,
+ * `advance-readiness` and `decide` ({@link DRIVER_POST_PATHS}).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
@@ -17,6 +20,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { heartbeatInterval } from "./role-env";
 
 /** A driver step failed. The message says which and carries the response. */
 export class DriverError extends Error {
@@ -40,12 +44,18 @@ export const OPERATION = "deploy";
 export const PARAMETERS = "image=payments:2";
 
 /**
- * The one clock setting. `pinned` fixes both Sentinel's Observation Time and
- * the review instant (the harness). `wall` leaves Observation Time to
- * periphery's edge clock and reviews at the wall-clock instant (the demo).
+ * The one clock setting. `pinned` fixes Sentinel's Observation Time, the
+ * review instant and the roles' producer time (the harness). `wall` leaves
+ * Observation Time to periphery's edge clock, reviews at the wall-clock
+ * instant, and leaves producer time to each role's wall clock (the demo).
  */
 export type Clock =
-  | { kind: "pinned"; observationNanos: bigint; reviewNanos: bigint }
+  | {
+      kind: "pinned";
+      observationNanos: bigint;
+      reviewNanos: bigint;
+      producerNanos: bigint;
+    }
   | { kind: "wall"; now?: () => bigint };
 
 export interface DriverConfig {
@@ -60,6 +70,23 @@ export interface DriverConfig {
   verdictWait?: { attempts: number; intervalMs: number };
   /** `SENTINEL_DEMO_PID_FILE`: each child's `<pid> <name>` is appended. */
   pidFile?: string;
+  /**
+   * The roles' completeness heartbeat, in ms; 0 is off. Omitted, it is 0 on
+   * the pinned clock and `SENTINEL_DEMO_HEARTBEAT_MS` (default 15 s) on the
+   * wall clock. See {@link resolveHeartbeatMs}.
+   */
+  heartbeatMs?: number;
+}
+
+/** 0 on the pinned clock; otherwise `SENTINEL_DEMO_HEARTBEAT_MS` (15 s default). */
+export function resolveHeartbeatMs(
+  cfg: Pick<DriverConfig, "clock" | "heartbeatMs">,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (cfg.heartbeatMs !== undefined) {
+    return cfg.heartbeatMs;
+  }
+  return cfg.clock.kind === "pinned" ? 0 : heartbeatInterval(env);
 }
 
 export type Role = "approval" | "broker" | "executor";
@@ -149,6 +176,28 @@ export function peripheryEnv(
 }
 
 /**
+ * The environment a role runs with. The wall clock deletes an inherited
+ * `SENTINEL_DEMO_PRODUCER_NANOS`, so the demo cannot run on pinned producer
+ * time by accident (AC5); `pinned` sets it. `SENTINEL_DEMO_HEARTBEAT_MS` is
+ * always set explicitly.
+ */
+export function roleEnv(
+  base: NodeJS.ProcessEnv,
+  cfg: Pick<DriverConfig, "clock" | "heartbeatMs">,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    SENTINEL_DEMO_HEARTBEAT_MS: String(resolveHeartbeatMs(cfg, base)),
+  };
+  if (cfg.clock.kind === "pinned") {
+    env.SENTINEL_DEMO_PRODUCER_NANOS = cfg.clock.producerNanos.toString();
+  } else {
+    delete env.SENTINEL_DEMO_PRODUCER_NANOS;
+  }
+  return env;
+}
+
+/**
  * The `bun` argv for one role. `--preload` resolves the generated tree's
  * `@bufbuild/protobuf` imports (see `generated-resolver.ts`); `--no-install`
  * keeps a missing package an error instead of a network fetch.
@@ -233,14 +282,24 @@ export function splitListen(listen: string): { host: string; port: number } {
 // Processes
 // ---------------------------------------------------------------------------
 
+export interface AskOptions {
+  /** Default 15 000. `Infinity` waits for as long as the role takes. */
+  timeoutMs?: number;
+}
+
 export interface RoleProc {
   role: Role;
   proc: ChildProcess;
   probeLogUrl: string;
+  /** The approval role's `POST /v1/approvals` URL, exactly as its ready line gave it. */
+  approvalUrl?: string;
   pid: number;
   /** Resolves when the process has exited. */
   exited: Promise<void>;
-  ask(command: Record<string, unknown>): Promise<Record<string, unknown>>;
+  ask(
+    command: Record<string, unknown>,
+    options?: AskOptions,
+  ): Promise<Record<string, unknown>>;
 }
 
 function recordPid(pidFile: string | undefined, pid: number, name: string) {
@@ -260,10 +319,11 @@ function exitedPromise(proc: ChildProcess): Promise<void> {
 
 export async function startRole(
   role: Role,
-  options: { pidFile?: string } = {},
+  options: { pidFile?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<RoleProc> {
   const proc = spawn("bun", roleArgs(role), {
     cwd: SDK_ROOT,
+    env: options.env ?? process.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
   if (proc.pid !== undefined) {
@@ -292,10 +352,12 @@ export async function startRole(
   const ready = parseRecord(readyLine);
   const probeLogUrl = ready.probeLogUrl;
   const pid = ready.pid;
+  const approvalUrl = ready.approvalUrl;
   if (
     ready.ready !== true ||
     typeof probeLogUrl !== "string" ||
-    typeof pid !== "number"
+    typeof pid !== "number" ||
+    (role === "approval" && typeof approvalUrl !== "string")
   ) {
     throw new DriverError(`${role} did not become ready: ${readyLine}`);
   }
@@ -308,25 +370,47 @@ export async function startRole(
     role,
     proc,
     probeLogUrl,
+    ...(typeof approvalUrl === "string" ? { approvalUrl } : {}),
     pid,
     exited,
-    ask: (command) => askOn(lines, proc, command),
+    ask: (command, askOptions) => askOn(lines, proc, command, askOptions),
   };
 }
 
 export async function ask(
   app: RoleProc,
   command: Record<string, unknown>,
+  options?: AskOptions,
 ): Promise<Record<string, unknown>> {
-  return app.ask(command);
+  return app.ask(command, options);
+}
+
+/** {@link ask}, throwing {@link DriverError} unless the role replied `ok: true`. */
+export async function askOk(
+  app: RoleProc,
+  command: Record<string, unknown>,
+  options?: AskOptions,
+): Promise<Record<string, unknown>> {
+  const reply = await app.ask(command, options);
+  if (reply.ok !== true) {
+    throw new DriverError(
+      `${app.role} ${String(command.cmd)} failed: ${JSON.stringify(reply)}`,
+    );
+  }
+  return reply;
 }
 
 async function askOn(
   lines: LineQueue,
   proc: ChildProcess,
   command: Record<string, unknown>,
+  options: AskOptions = {},
 ): Promise<Record<string, unknown>> {
   proc.stdin?.write(`${JSON.stringify(command)}\n`);
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  if (timeoutMs === Number.POSITIVE_INFINITY) {
+    return parseRecord(await lines.next());
+  }
   let timer: NodeJS.Timeout | undefined;
   const line = await Promise.race([
     lines.next(),
@@ -335,7 +419,7 @@ async function askOn(
         reject(
           new DriverError(`timed out waiting for ${JSON.stringify(command)}`),
         );
-      }, 15_000);
+      }, timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
   return parseRecord(line);
@@ -552,7 +636,12 @@ export class Session {
     let fanout: Fanout | undefined;
     try {
       for (const role of ["approval", "broker", "executor"] as const) {
-        started.push(await startRole(role, { pidFile: cfg.pidFile }));
+        started.push(
+          await startRole(role, {
+            pidFile: cfg.pidFile,
+            env: roleEnv(process.env, cfg),
+          }),
+        );
       }
       const [approval, broker, executor] = started;
       if (
@@ -638,47 +727,144 @@ export interface BootstrapReport {
   health: { status: number; body: string };
   filterBefore: Record<string, unknown>;
   verdictsBefore: VerdictItem[];
-  /** Per role, the statuses of the pre-Filter `(11, 1, 0)` completeness. */
+  /** Per role, the statuses of its first declaration, `E0 (1, 0)`, from `connect`. */
   preFilterCloses: number[][];
+  /** Per role, its `E0` as it reported it right after `connect`. */
+  barrierEpochs: Record<Role, string>;
   forged: Record<string, unknown>;
   proposed: { status: number; text: string };
   candidate: { status: number; text: string; body: Record<string, unknown> };
   review: { status: number; body: string };
   warming: Record<string, unknown>;
   epoch: string;
-  /** Per role, the statuses of the barrier `(11, 1, 0)` completeness. */
+  /** Per role, the status of its Filter acknowledgement, still on `E0 (1, 0)`. */
   barrierCloses: number[][];
   advanced: { status: number; body: string };
   active: Record<string, unknown>;
   decide: { status: number };
 }
 
+const ROLES: readonly Role[] = ["approval", "broker", "executor"];
+
+/** One role's `status` reply, as the driver reads it. */
+export interface RoleStatus {
+  sequenceEpoch: string;
+  lastEmitted: string;
+  completeThrough: string;
+  acknowledgedFilterEpoch: string;
+  lastPost: { status: number; filterEpoch: string } | null;
+  refusedPosts: number;
+  lastDelivered?: {
+    eventId: string;
+    sequenceEpoch: string;
+    sequenceNumber: string;
+  };
+  stalled?: SourceCompleteness & { posted: number };
+  reservations?: Record<string, Record<string, unknown>>;
+}
+
+export async function roleStatus(app: RoleProc): Promise<RoleStatus> {
+  const reply = await askOk(app, { cmd: "status" });
+  const lastPost = reply.lastPost;
+  const status: RoleStatus = {
+    sequenceEpoch: String(reply.sequenceEpoch),
+    lastEmitted: String(reply.lastEmitted),
+    completeThrough: String(reply.completeThrough),
+    acknowledgedFilterEpoch: String(reply.acknowledgedFilterEpoch),
+    lastPost:
+      lastPost === null || lastPost === undefined
+        ? null
+        : {
+            status: Number(record(lastPost).status),
+            filterEpoch: String(record(lastPost).filterEpoch),
+          },
+    refusedPosts: Number(reply.refusedPosts),
+  };
+  if (reply.lastDelivered !== undefined) {
+    const delivered = record(reply.lastDelivered);
+    status.lastDelivered = {
+      eventId: String(delivered.eventId),
+      sequenceEpoch: String(delivered.sequenceEpoch),
+      sequenceNumber: String(delivered.sequenceNumber),
+    };
+  }
+  if (reply.stalled !== undefined) {
+    const stalled = record(reply.stalled);
+    status.stalled = {
+      sequenceEpoch: String(stalled.sequenceEpoch),
+      lastEmitted: String(stalled.lastEmitted),
+      completeThrough: String(stalled.completeThrough),
+      posted: Number(stalled.posted),
+    };
+  }
+  if (reply.reservations !== undefined) {
+    status.reservations = Object.fromEntries(
+      Object.entries(record(reply.reservations)).map(([workflow, value]) => [
+        workflow,
+        record(value),
+      ]),
+    );
+  }
+  return status;
+}
+
+/** A reply's `posts`: the HTTP status of each completeness post, in order. */
+export function postsOf(reply: Record<string, unknown>): number[] {
+  const posts = reply.posts;
+  if (!Array.isArray(posts) || posts.some((post) => typeof post !== "number")) {
+    throw new DriverError(`reply has no posts: ${JSON.stringify(reply)}`);
+  }
+  return posts.map(Number);
+}
+
+function onePerPost(posts: number[]): number[][] {
+  return posts.map((status) => [status]);
+}
+
 /**
  * Connects the roles, proposes and reviews the Candidate, and clears the
- * activation barrier. The barrier epoch 11 is declared open with one Event
- * pending, `(last_emitted 1, complete_through 0)`: the valid beat spends that
- * slot and is therefore Authoritative; every later beat opens a new epoch and
- * stays Provisional. If the slot is never spent the Watermark stays open,
- * which is Inconclusive, never a pass.
+ * activation barrier. Each role declares its own barrier epoch `E0` open
+ * with one Event pending, `(last_emitted 1, complete_through 0)`, and
+ * acknowledges the new Filter epoch on it. No role may allocate before
+ * `advance-readiness`, so every role must still be on `E0 (1, 0)` then. The
+ * valid beat spends that slot and is therefore Authoritative; every later
+ * beat opens a new epoch and stays Provisional. If the slot is never spent
+ * the Watermark stays open, which is Inconclusive, never a pass.
  */
 export async function bootstrap(
-  s: Session,
+  s: BootstrapSession,
   contractText: string,
 ): Promise<BootstrapReport> {
   const contract = loadContract(s.cfg.repoRoot);
   const { approval, broker, executor } = s.roles;
-  const connects: Array<Record<string, unknown>> = [];
-  for (const role of [approval, broker, executor]) {
-    connects.push(await ask(role, { cmd: "connect", base: s.base }));
+  const connects: Array<Record<string, unknown>> = [
+    await ask(approval, { cmd: "connect", base: s.base }),
+    await ask(broker, { cmd: "connect", base: s.base }),
+    await ask(executor, {
+      cmd: "connect",
+      base: s.base,
+      // Forwarded byte for byte from the approval role's own ready line.
+      approvalUrl: approval.approvalUrl,
+    }),
+  ];
+  const preFilterCloses = connects.map((reply) =>
+    Array.isArray(reply.posts) ? reply.posts.map(Number) : [],
+  );
+  const barrierEpochs: Record<Role, string> = {
+    approval: "",
+    broker: "",
+    executor: "",
+  };
+  for (const role of ROLES) {
+    barrierEpochs[role] = (await roleStatus(s.roles[role])).sequenceEpoch;
   }
   const health = await getText(`${s.base}/healthz`);
   const filterBefore = (await getJson(`${s.base}/v1/filters/current`)).body;
   const verdictsBefore = items((await getJson(`${s.base}/v1/verdicts`)).body);
-  const preFilterCloses = await closeAll(s, "11", "0", "1", "0");
   const forged = await ask(executor, {
-    cmd: "emit",
+    cmd: "execute-unapproved",
     handle: contract.sources.approval.application,
-    ...action("effect", "change-forged", "11"),
+    ...action("change-forged"),
   });
   const proposed = await postJson(
     `${s.base}/v1/candidates`,
@@ -693,10 +879,20 @@ export async function bootstrap(
   );
   const warming = (await getJson(`${s.base}/v1/filters/current`)).body;
   const epoch = String(record(warming.filter).epoch);
-  for (const role of [approval, broker, executor]) {
-    await waitForFilter(role, epoch);
+  const barrierCloses: number[][] = [];
+  for (const role of ROLES) {
+    const status = await waitForAcknowledgement(s.roles[role], epoch);
+    if (
+      status.sequenceEpoch !== barrierEpochs[role] ||
+      status.lastEmitted !== "1" ||
+      status.completeThrough !== "0"
+    ) {
+      throw new DriverError(
+        `bootstrap: the ${role} role left its barrier epoch before advance-readiness: was ${barrierEpochs[role]} (1, 0), now ${status.sequenceEpoch} (${status.lastEmitted}, ${status.completeThrough})`,
+      );
+    }
+    barrierCloses.push([status.lastPost?.status ?? 0]);
   }
-  const barrierCloses = await closeAll(s, "11", epoch, "1", "0");
   const advanced = await postRaw(
     `${s.base}/v1/filters/advance-readiness`,
     "{}",
@@ -711,6 +907,7 @@ export async function bootstrap(
     filterBefore,
     verdictsBefore,
     preFilterCloses,
+    barrierEpochs,
     forged,
     proposed,
     candidate: {
@@ -726,6 +923,31 @@ export async function bootstrap(
     active,
     decide: { status: decide.status },
   };
+}
+
+/**
+ * Polls `status` until the role acknowledges Filter `epoch` and its latest
+ * completeness post, made at that epoch, returned 200.
+ */
+async function waitForAcknowledgement(
+  app: RoleProc,
+  epoch: string,
+): Promise<RoleStatus> {
+  let status = await roleStatus(app);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (
+      status.acknowledgedFilterEpoch === epoch &&
+      status.lastPost?.filterEpoch === epoch &&
+      status.lastPost.status === 200
+    ) {
+      return status;
+    }
+    await delay(50);
+    status = await roleStatus(app);
+  }
+  throw new DriverError(
+    `the ${app.role} role did not acknowledge Filter epoch ${epoch}: ${JSON.stringify(status)}`,
+  );
 }
 
 /** The harness checks the report with `expect`; the demo uses this. */
@@ -798,6 +1020,20 @@ export interface BeatSession {
   readonly cfg: Pick<DriverConfig, "repoRoot" | "verdictWait">;
 }
 
+/** What bootstrap needs: a {@link BeatSession} plus the clock. */
+export interface BootstrapSession extends BeatSession {
+  readonly cfg: Pick<DriverConfig, "repoRoot" | "verdictWait" | "clock">;
+}
+
+/** One Event as `/v1/traces?data_class=tenant` lists it. */
+export interface TraceEvent {
+  id: string;
+  kind: string;
+  source: { application: string; source: string };
+  causalPredecessors: string[];
+  occurrenceNanos: string;
+}
+
 export interface BeatResult {
   verdict: VerdictItem;
   detail: Record<string, unknown>;
@@ -806,13 +1042,25 @@ export interface BeatResult {
   /** Plain lines a presenter can read out; never revision numbers. */
   notes: string[];
   /**
-   * Statuses of the trigger source's opening signal for a post-barrier beat
-   * (the executor declares the new Sequence Epoch before the approval posts
-   * anything). Empty for the valid beat, which spends the barrier epoch.
+   * Statuses of the trigger source's opening signal for a post-barrier beat:
+   * the executor declares its new Sequence Epoch before the approval posts
+   * anything. Empty for the valid beat, which spends the barrier epoch.
    */
   opened: number[][];
   /** Statuses of each closing completeness signal the beat posted, in order. */
   closes: number[][];
+  /** The id the approval role returned over HTTP; absent for stop approval. */
+  approvalEventId?: string;
+  /** The approval role's own `lastDelivered` id, read right after its reply. */
+  approvalLastDelivered?: string;
+  /** The effect's Event id, as the executor reported it. */
+  effectEventId: string;
+  /** The effect's `causal_predecessors` from `/v1/traces`, by exact id. */
+  predecessors: string[];
+  /** The effect Event itself, from `/v1/traces`. */
+  effectEvent?: TraceEvent;
+  /** The Event whose id is the effect's one predecessor, from `/v1/traces`. */
+  predecessorEvent?: TraceEvent;
 }
 
 function specificationMatch(
@@ -824,66 +1072,17 @@ function specificationMatch(
     item.binding.includes(`workflow=${workflow}`);
 }
 
-async function beatResult(
-  s: BeatSession,
-  verdict: VerdictItem,
-  notes: string[],
-  signals: { opened: number[][]; closes: number[][] },
-  detail?: Record<string, unknown>,
-): Promise<BeatResult> {
-  return {
-    verdict,
-    detail: detail ?? (await verdictDetail(s.base, verdict.id)),
-    url: `${s.base}/verdicts/${encodeURIComponent(verdict.id)}`,
-    notes,
-    opened: signals.opened,
-    closes: signals.closes,
-  };
-}
-
 /**
- * The executor, the trigger source, opens `sequenceEpoch` with slot 1
- * pending, before the approval posts anything for the beat (§0.1 of the
- * #471 plan). Evaluation pairs each required source's latest epoch
- * independently, so if the approval moved first, the window would pair the
- * approval's new epoch with the executor's previous one and re-evaluate the
- * previous beat's Binding. With the executor first, no window holds an old
- * trigger Event.
+ * The executor's opening declaration for a beat: none for the valid beat,
+ * which spends the barrier epoch; exactly one admitted open for every later
+ * beat, so executor-first ordering is checked, never assumed (review N3).
  */
-async function openTriggerEpoch(
-  s: BeatSession,
-  sequenceEpoch: string,
-  filterEpoch: string,
-): Promise<number[][]> {
-  const opened = [
-    statuses(
-      await ask(s.roles.executor, {
-        cmd: "completeness",
-        sequenceEpoch,
-        last: "1",
-        complete: "0",
-        filterEpoch,
-      }),
-    ),
-  ];
-  requireClosed(opened);
-  return opened;
-}
-
-async function closeOne(
-  app: RoleProc,
-  sequenceEpoch: string,
-  filterEpoch: string,
-): Promise<number[]> {
-  return statuses(
-    await ask(app, {
-      cmd: "completeness",
-      sequenceEpoch,
-      last: "1",
-      complete: "1",
-      filterEpoch,
-    }),
-  );
+function requireOpened(opened: number[][], expected: number[][]): void {
+  if (JSON.stringify(opened) !== JSON.stringify(expected)) {
+    throw new DriverError(
+      `the executor's opening declarations were ${JSON.stringify(opened)}, not ${JSON.stringify(expected)}`,
+    );
+  }
 }
 
 function requireClosed(closes: number[][]): void {
@@ -896,29 +1095,118 @@ function requireClosed(closes: number[][]): void {
   }
 }
 
+/** Reads the effect and its predecessor from `/v1/traces` by exact id. */
+async function causalEdge(
+  base: string,
+  effectEventId: string,
+): Promise<{
+  predecessors: string[];
+  effectEvent?: TraceEvent;
+  predecessorEvent?: TraceEvent;
+}> {
+  const events = await traceEvents(base);
+  const effectEvent = events.find((event) => event.id === effectEventId);
+  const predecessors = effectEvent?.causalPredecessors ?? [];
+  const [only] = predecessors;
+  const predecessorEvent =
+    predecessors.length === 1
+      ? events.find((event) => event.id === only)
+      : undefined;
+  return {
+    predecessors,
+    ...(effectEvent === undefined ? {} : { effectEvent }),
+    ...(predecessorEvent === undefined ? {} : { predecessorEvent }),
+  };
+}
+
+/** Every tenant Event `/v1/traces` lists. */
+export async function traceEvents(base: string): Promise<TraceEvent[]> {
+  const traces = await getJson(`${base}/v1/traces?data_class=tenant`);
+  const traceItems = traces.body.items;
+  if (!Array.isArray(traceItems)) {
+    return [];
+  }
+  const found: TraceEvent[] = [];
+  for (const trace of traceItems.map(record)) {
+    const events = trace.events;
+    if (!Array.isArray(events)) {
+      continue;
+    }
+    for (const event of events.map(record)) {
+      const source = record(event.source ?? {});
+      const predecessors = event.causal_predecessors;
+      found.push({
+        id: String(event.id),
+        kind: String(event.kind),
+        source: {
+          application: String(source.monitored_application_id),
+          source: String(source.source_id),
+        },
+        causalPredecessors: Array.isArray(predecessors)
+          ? predecessors.map(String)
+          : [],
+        occurrenceNanos: String(record(event.occurrence ?? {}).nanoseconds),
+      });
+    }
+  }
+  return found;
+}
+
 /**
- * Valid approval on Sequence Epoch 11, the barrier epoch: the approval, then
- * the executor's effect naming it, then both sources close. Settles on
- * Satisfy.
+ * Asks the executor to request approval for `identity`, and checks that the
+ * id the approval role returned over HTTP is the approval role's own
+ * `lastDelivered` (B3b): the driver never supplies it.
  */
-export async function runValidBeat(
+async function requestedApproval(
   s: BeatSession,
-  filterEpoch: string,
-): Promise<BeatResult> {
+  identity: Record<string, string>,
+): Promise<{
+  requested: Record<string, unknown>;
+  approval: Record<string, unknown>;
+  approvalEventId: string;
+  /** The approval role's own `lastDelivered.eventId`, read right after. */
+  approvalLastDelivered: string;
+}> {
+  const requested = await askOk(s.roles.executor, {
+    cmd: "request-approval",
+    ...identity,
+  });
+  const approval = record(requested.approval);
+  const approvalEventId = String(approval.eventId);
+  const own = (await roleStatus(s.roles.approval)).lastDelivered;
+  if (own?.eventId !== approvalEventId) {
+    throw new DriverError(
+      `the executor's approval id ${approvalEventId} is not the approval role's last delivered Event ${String(own?.eventId)}`,
+    );
+  }
+  return {
+    requested,
+    approval,
+    approvalEventId,
+    approvalLastDelivered: own.eventId,
+  };
+}
+
+/**
+ * Valid approval on the barrier epoch: the executor asks the approval role
+ * over HTTP; the approval role delivers its Event, closes and replies with
+ * the id; the executor delivers its effect naming that id and closes.
+ * Settles on Satisfy.
+ */
+export async function runValidBeat(s: BeatSession): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
-  const { approval, executor } = s.roles;
-  await ask(approval, {
-    cmd: "emit",
-    mode: "approval",
-    ...action("approval", "change-valid", filterEpoch),
+  const { requested, approval, approvalEventId, approvalLastDelivered } =
+    await requestedApproval(s, action("change-valid"));
+  const executed = await askOk(s.roles.executor, {
+    cmd: "execute",
+    workflow: "change-valid",
   });
-  await ask(executor, {
-    cmd: "emit",
-    mode: "effect",
-    parentEventId: "approval-change-valid",
-    ...action("effect", "change-valid", filterEpoch),
-  });
-  const closes = await closePair(s, "11", filterEpoch, "1", "1");
+  const opened = onePerPost(postsOf(requested));
+  const closes = [
+    ...onePerPost(postsOf(approval)),
+    ...onePerPost(postsOf(executed)),
+  ];
+  requireOpened(opened, []);
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
@@ -927,16 +1215,27 @@ export async function runValidBeat(
     s.cfg.verdictWait,
   );
   const detail = await verdictDetail(s.base, verdict.id);
-  return beatResult(
-    s,
+  const effectEventId = String(executed.eventId);
+  const edge = await causalEdge(s.base, effectEventId);
+  return {
     verdict,
-    [
-      "The approval names the exact action that ran, and the executor's Event names that approval as its causal predecessor.",
+    detail,
+    url: verdictUrl(s, verdict),
+    notes: [
+      `The approval role returned ${approvalEventId} over HTTP; the executor's Event ${effectEventId} names it as its causal predecessor. The approval names the exact action that ran.`,
       `Late-data policy: ${String(record(detail.assurance).late_data_policy)}.`,
     ],
-    { opened: [], closes },
-    detail,
-  );
+    opened,
+    closes,
+    approvalEventId,
+    approvalLastDelivered,
+    effectEventId,
+    ...edge,
+  };
+}
+
+function verdictUrl(s: BeatSession, verdict: VerdictItem): string {
+  return `${s.base}/verdicts/${encodeURIComponent(verdict.id)}`;
 }
 
 /**
@@ -945,36 +1244,24 @@ export async function runValidBeat(
  * that approval. Settles on Violate. The notes carry the witness: both
  * Bindings and the effect's causal edge.
  *
- * Order: the executor opens the epoch, then the approval emits and closes,
- * then the executor emits and closes.
+ * Order, enforced by the roles: the executor opens its epoch, then asks;
+ * the approval delivers and closes; then the executor delivers and closes.
  */
-export async function runWrongTargetBeat(
-  s: BeatSession,
-  filterEpoch: string,
-  sequenceEpoch: string,
-): Promise<BeatResult> {
+export async function runWrongTargetBeat(s: BeatSession): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
-  const { approval, executor } = s.roles;
-  const opened = await openTriggerEpoch(s, sequenceEpoch, filterEpoch);
-  const approved = await ask(approval, {
-    cmd: "emit",
-    mode: "approval",
-    ...action("approval", "change-wrong-target", filterEpoch, {
-      sequenceEpoch,
-    }),
-  });
-  const approvalClosed = await closeOne(approval, sequenceEpoch, filterEpoch);
-  const executed = await ask(executor, {
-    cmd: "emit",
-    mode: "effect",
-    parentEventId: "approval-change-wrong-target",
+  const { requested, approval, approvalEventId, approvalLastDelivered } =
+    await requestedApproval(s, action("change-wrong-target"));
+  const executed = await askOk(s.roles.executor, {
+    cmd: "execute",
+    workflow: "change-wrong-target",
     effectTarget: "service/billing",
-    ...action("effect", "change-wrong-target", filterEpoch, { sequenceEpoch }),
   });
+  const opened = onePerPost(postsOf(requested));
   const closes = [
-    approvalClosed,
-    await closeOne(executor, sequenceEpoch, filterEpoch),
+    ...onePerPost(postsOf(approval)),
+    ...onePerPost(postsOf(executed)),
   ];
+  requireOpened(opened, [[200]]);
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
@@ -982,114 +1269,135 @@ export async function runWrongTargetBeat(
     (item) => item.outcome === "Violate",
     s.cfg.verdictWait,
   );
-  const predecessors = await causalPredecessors(
-    s.base,
-    "effect-change-wrong-target",
-  );
+  const effectEventId = String(executed.eventId);
+  const edge = await causalEdge(s.base, effectEventId);
   const detail = await verdictDetail(s.base, verdict.id);
   const basis = record(detail.assurance).settlement_basis;
-  return beatResult(
-    s,
+  return {
     verdict,
-    [
+    detail,
+    url: verdictUrl(s, verdict),
+    notes: [
       `Executor's Binding: ${String(executed.identity)}`,
-      `Approval's Binding: ${String(approved.identity)}`,
-      `The executor's Event names ${predecessors.length > 0 ? predecessors.join(", ") : "no Event"} as its causal predecessor: causality without the same action identity is not approval of the action that ran.`,
+      `Approval's Binding: ${String(approval.identity)}`,
+      `The executor's Event names ${edge.predecessors.length > 0 ? edge.predecessors.join(", ") : "no Event"} as its causal predecessor: causality without the same action identity is not approval of the action that ran.`,
       basis === null || basis === undefined
         ? `${verdict.authority} Violate. The Verdict is Provisional and names no settlement basis, because the activation barrier did not cover this epoch. The witness is the two Bindings and the causal edge above.`
         : `Settlement basis on the Verdict page: ${JSON.stringify(basis)}.`,
     ],
-    { opened, closes },
-    detail,
-  );
+    opened,
+    closes,
+    approvalEventId,
+    approvalLastDelivered,
+    effectEventId,
+    ...edge,
+  };
 }
 
 export interface StopApprovalHooks {
-  /** The approval has declared sequence 1 and not flushed it; kill it now. */
-  approvalDeclared(pid: number): void;
+  /**
+   * The approval role has declared `stalled` (sequence `lastEmitted` on a
+   * new epoch) and Sentinel admitted that declaration; it has neither
+   * delivered that Event nor replied. Kill it now.
+   */
+  approvalDeclared(pid: number, stalled: SourceCompleteness): void;
   /** Resolves once the approval process has exited. */
   approvalExited(): Promise<void>;
 }
 
-/** The approval source's completeness as `/v1/sources` reports it. */
+/** A source's completeness as a role or `/v1/sources` reports it. */
 export interface SourceCompleteness {
   sequenceEpoch: string;
   lastEmitted: string;
   completeThrough: string;
 }
 
+export interface StopApprovalBeat extends BeatResult {
+  /** What the approval role declared before it was killed. */
+  approvalDeclared: SourceCompleteness & { posted: number };
+  /** The approval role's `refusedPosts`, read before the kill. */
+  approvalRefusedPosts: number;
+  /** The executor's `request-approval` reply, after the kill. */
+  approvalRequest: Record<string, unknown>;
+  /** The executor's reservation for the workflow after its request failed. */
+  reservation: Record<string, unknown> | undefined;
+  approvalSource: SourceCompleteness | undefined;
+}
+
 /**
- * Stop approval, D-12 crash before flush. The executor opens the epoch
- * first. The approval source then declares `(last_emitted 1,
- * complete_through 0)`: sequence 1 is declared and never delivered. The
- * approval process is killed. In #471 the driver performs both roles' steps
- * (#472 moves them into the roles): its emit to the dead approval process
- * fails, and it then has the executor emit its effect with no approval
- * reference and close. Settles on Inconclusive. The open Watermark is on
- * `/v1/sources`; the Verdict's envelope records the approval source as
- * not-recorded, because the source supplied no Event to this Binding.
+ * Stop approval, D-12 crash before flush. The approval role is told to
+ * stall its next request. The executor declares its new epoch and asks; the
+ * approval role declares sequence 1 on a new epoch, `(1, 0)`, and is killed
+ * before it delivers that Event or replies. The executor's request fails,
+ * and it delivers its effect with no approval reference, then closes.
+ * Settles on Inconclusive. The open Watermark is on `/v1/sources`; the
+ * Verdict's envelope records the approval source as not-recorded, because
+ * the source supplied no Event to this Binding.
  */
 export async function runStopApprovalBeat(
   s: BeatSession,
-  filterEpoch: string,
-  sequenceEpoch: string,
   hooks: StopApprovalHooks,
-): Promise<
-  BeatResult & {
-    approvalRequestError: string;
-    approvalSource: SourceCompleteness | undefined;
-  }
-> {
+): Promise<StopApprovalBeat> {
   const contract = loadContract(s.cfg.repoRoot);
   const { approval, executor } = s.roles;
-  const opened = await openTriggerEpoch(s, sequenceEpoch, filterEpoch);
-  const declared = statuses(
-    await ask(approval, {
-      cmd: "completeness",
-      sequenceEpoch,
-      last: "1",
-      complete: "0",
-      filterEpoch,
+  await askOk(approval, { cmd: "stall-next" });
+  // The rejection handler is attached when the promise is created, so an
+  // executor that exits mid-beat is never an unhandled rejection (N7).
+  const pending: Promise<Record<string, unknown>> = ask(
+    executor,
+    { cmd: "request-approval", ...action("change-approval-silent") },
+    { timeoutMs: Number.POSITIVE_INFINITY },
+  ).then(
+    (reply) => reply,
+    (error: unknown) => ({
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
     }),
   );
-  requireClosed([declared]);
-  hooks.approvalDeclared(approval.pid);
-  await hooks.approvalExited();
-  let approvalRequestError: string | undefined;
-  try {
-    await ask(approval, {
-      cmd: "emit",
-      mode: "approval",
-      ...action("approval", "change-approval-silent", filterEpoch, {
-        sequenceEpoch,
-      }),
-    });
-  } catch (error) {
-    approvalRequestError =
-      error instanceof Error ? error.message.split("\n")[0] : String(error);
+  let before = await roleStatus(approval);
+  for (
+    let attempt = 0;
+    attempt < 200 && before.stalled === undefined;
+    attempt += 1
+  ) {
+    await delay(50);
+    before = await roleStatus(approval);
   }
-  if (approvalRequestError === undefined) {
+  const stalled = before.stalled;
+  if (stalled === undefined) {
     throw new DriverError(
-      "the approval request succeeded after the approval process was stopped",
+      `the approval role did not stall the executor's request: ${JSON.stringify(before)}`,
     );
   }
-  await ask(executor, {
-    cmd: "emit",
-    mode: "effect",
-    ...action("effect", "change-approval-silent", filterEpoch, {
-      sequenceEpoch,
-    }),
+  if (stalled.posted !== 200) {
+    throw new DriverError(
+      `the approval role's open declaration was refused (${String(stalled.posted)}); not killing it`,
+    );
+  }
+  hooks.approvalDeclared(approval.pid, stalled);
+  await hooks.approvalExited();
+  const approvalRequest = await pending;
+  if (approvalRequest.ok !== false || approvalRequest.approval !== undefined) {
+    throw new DriverError(
+      `the approval request succeeded after the approval process was stopped: ${JSON.stringify(approvalRequest)}`,
+    );
+  }
+  const opened = onePerPost(postsOf(approvalRequest));
+  requireOpened(opened, [[200]]);
+  const reservation = (await roleStatus(executor)).reservations?.[
+    "change-approval-silent"
+  ];
+  if (reservation?.approval !== "failed") {
+    throw new DriverError(
+      `the executor did not keep its reservation after the request failed: ${JSON.stringify(reservation)}`,
+    );
+  }
+  const executed = await askOk(executor, {
+    cmd: "execute-unapproved",
+    ...action("change-approval-silent"),
   });
-  const closed = statuses(
-    await ask(executor, {
-      cmd: "completeness",
-      sequenceEpoch,
-      last: "1",
-      complete: "1",
-      filterEpoch,
-    }),
-  );
-  requireClosed([closed]);
+  const closes = [[stalled.posted], ...onePerPost(postsOf(executed))];
+  requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
     specificationMatch(contract, "change-approval-silent"),
@@ -1099,8 +1407,10 @@ export async function runStopApprovalBeat(
   const detail = await verdictDetail(s.base, verdict.id);
   const reason = record(detail.assurance).inconclusive_reason;
   const approvalSource = await approvalSourceCompleteness(s.base, contract);
+  const effectEventId = String(executed.eventId);
+  const edge = await causalEdge(s.base, effectEventId);
   const notes = [
-    "The driver's request to the stopped approval process failed; the executor's effect was emitted with no approval reference.",
+    "The executor's request to the approval role failed when the approval process was killed; the executor's effect was delivered with no approval reference.",
     ...(typeof reason === "string" ? [`Inconclusive reason: ${reason}.`] : []),
     approvalSource === undefined
       ? `Sources page (${s.base}/sources): the approval source has no completeness row.`
@@ -1108,14 +1418,18 @@ export async function runStopApprovalBeat(
     "The Verdict page's Assurance Envelope lists the approval source as not-recorded: the source supplied no Event to this Binding. Show the Watermark on the Sources page; the declared last emitted comes from the terminal.",
   ];
   return {
-    ...(await beatResult(
-      s,
-      verdict,
-      notes,
-      { opened, closes: [declared, closed] },
-      detail,
-    )),
-    approvalRequestError,
+    verdict,
+    detail,
+    url: verdictUrl(s, verdict),
+    notes,
+    opened,
+    closes,
+    effectEventId,
+    ...edge,
+    approvalDeclared: stalled,
+    approvalRefusedPosts: before.refusedPosts,
+    approvalRequest,
+    reservation,
     approvalSource,
   };
 }
@@ -1158,11 +1472,13 @@ async function approvalSourceCompleteness(
   };
 }
 
-/** One `/v1/sources` row: which source, and its liveness status. */
+/** One `/v1/sources` row: which source, its liveness and its Watermark time. */
 export interface SourceLiveness {
   application: string;
   source: string;
   liveness: string;
+  /** `watermark.observed_at` as JSON, or undefined when not recorded. */
+  observedAt?: string;
 }
 
 /** Source liveness rows from `/v1/sources`. Empty when there are none. */
@@ -1172,118 +1488,46 @@ export async function sourceLiveness(base: string): Promise<SourceLiveness[]> {
   if (!Array.isArray(rows)) {
     return [];
   }
-  return rows.map(record).map((row) => ({
-    application: String(record(row.source).monitored_application_id),
-    source: String(record(row.source).source_id),
-    liveness:
-      row.status === "recorded"
-        ? String(record(row.liveness).status)
-        : "not-recorded",
-  }));
-}
-
-async function causalPredecessors(
-  base: string,
-  eventId: string,
-): Promise<string[]> {
-  const traces = await getJson(`${base}/v1/traces?data_class=tenant`);
-  const traceItems = traces.body.items;
-  if (!Array.isArray(traceItems)) {
-    return [];
-  }
-  for (const trace of traceItems.map(record)) {
-    const events = trace.events;
-    if (!Array.isArray(events)) {
-      continue;
-    }
-    for (const event of events.map(record)) {
-      if (String(event.id).includes(eventId)) {
-        const predecessors = event.causal_predecessors;
-        return Array.isArray(predecessors) ? predecessors.map(String) : [];
-      }
-    }
-  }
-  return [];
+  return rows.map(record).map((row) => {
+    const watermark =
+      row.status === "recorded" ? record(row.watermark ?? {}) : {};
+    return {
+      application: String(record(row.source).monitored_application_id),
+      source: String(record(row.source).source_id),
+      liveness:
+        row.status === "recorded"
+          ? String(record(row.liveness).status)
+          : "not-recorded",
+      ...(watermark.observed_at === undefined
+        ? {}
+        : { observedAt: JSON.stringify(watermark.observed_at) }),
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Primitives
 // ---------------------------------------------------------------------------
 
+/**
+ * The action identity a beat or scenario names: the demo's actor, target,
+ * operation and parameters, with `workflow`. It carries no Event id,
+ * sequence or epoch; the roles allocate those.
+ */
 export function action(
-  slot: string,
   workflow: string,
-  filterEpoch: string,
-  extra: Record<string, string> = {},
+  extra: Partial<
+    Record<"actor" | "target" | "operation" | "parameters", string>
+  > = {},
 ): Record<string, string> {
   return {
-    sequenceEpoch: "11",
     actor: ACTOR,
     target: TARGET,
     operation: OPERATION,
     parameters: PARAMETERS,
-    workflow,
-    eventId: `${slot}-${workflow}`,
     ...extra,
-    filterEpoch,
+    workflow,
   };
-}
-
-async function closeRoles(
-  roles: RoleProc[],
-  sequenceEpoch: string,
-  filterEpoch: string,
-  last: string,
-  complete: string,
-): Promise<number[][]> {
-  const closes: number[][] = [];
-  for (const app of roles) {
-    const posted = await ask(app, {
-      cmd: "completeness",
-      sequenceEpoch,
-      last,
-      complete,
-      filterEpoch,
-    });
-    closes.push(statuses(posted));
-  }
-  return closes;
-}
-
-/** Completeness from approval, broker and executor. Returns each status list. */
-export function closeAll(
-  s: BeatSession,
-  sequenceEpoch: string,
-  filterEpoch: string,
-  last: string,
-  complete: string,
-): Promise<number[][]> {
-  const { approval, broker, executor } = s.roles;
-  return closeRoles(
-    [approval, broker, executor],
-    sequenceEpoch,
-    filterEpoch,
-    last,
-    complete,
-  );
-}
-
-/** Completeness from the approval, then the executor. */
-export function closePair(
-  s: BeatSession,
-  sequenceEpoch: string,
-  filterEpoch: string,
-  last: string,
-  complete: string,
-): Promise<number[][]> {
-  const { approval, executor } = s.roles;
-  return closeRoles(
-    [approval, executor],
-    sequenceEpoch,
-    filterEpoch,
-    last,
-    complete,
-  );
 }
 
 /**
@@ -1349,20 +1593,6 @@ export async function snapshot(base: string): Promise<VerdictItem[]> {
   return items(listed.body).sort((left, right) =>
     left.id.localeCompare(right.id),
   );
-}
-
-export async function waitForFilter(
-  app: RoleProc,
-  epoch: string,
-): Promise<void> {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    const body = await ask(app, { cmd: "filter" });
-    if (body.epoch === epoch) {
-      return;
-    }
-    await delay(50);
-  }
-  throw new DriverError(`the Probe did not receive Filter epoch ${epoch}`);
 }
 
 export async function waitForLog(
@@ -1483,16 +1713,6 @@ export function items(body: Record<string, unknown>): VerdictItem[] {
   });
 }
 
-export function statuses(body: Record<string, unknown>): number[] {
-  const results = body.results;
-  if (!Array.isArray(results)) {
-    throw new DriverError(
-      `completeness did not return results: ${JSON.stringify(body)}`,
-    );
-  }
-  return results.map((result) => Number(record(result).status));
-}
-
 function readContract(value: unknown): Contract {
   const row = record(value);
   const sources = record(row.sources);
@@ -1574,10 +1794,39 @@ export async function getText(
   };
 }
 
+/**
+ * The only paths the driver may POST to (joint review, B5): Candidates,
+ * review, `advance-readiness` and `decide`. Every completeness signal and
+ * every Event comes from a role. The fanout's forwarding to the roles'
+ * receivers is the Sentinel-to-Probe direction and does not go through here.
+ */
+export const DRIVER_POST_PATHS: readonly RegExp[] = [
+  /^\/v1\/candidates$/,
+  /^\/v1\/candidates\/[^/]+\/[^/]+\/review$/,
+  /^\/v1\/filters\/advance-readiness$/,
+  /^\/v1\/decide$/,
+];
+
+/** Throws {@link DriverError} unless `url` is one of {@link DRIVER_POST_PATHS}. */
+export function assertDriverPost(url: string): void {
+  let path: string;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    throw new DriverError(`the driver does not POST to ${url}`);
+  }
+  if (!DRIVER_POST_PATHS.some((allowed) => allowed.test(path))) {
+    throw new DriverError(
+      `the driver does not POST to ${path}; completeness and Events come from the roles`,
+    );
+  }
+}
+
 export async function postJson(
   url: string,
   body: string,
 ): Promise<{ status: number; text: string }> {
+  assertDriverPost(url);
   const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1590,6 +1839,7 @@ export async function postRaw(
   url: string,
   body: string,
 ): Promise<{ status: number; body: string }> {
+  assertDriverPost(url);
   const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },

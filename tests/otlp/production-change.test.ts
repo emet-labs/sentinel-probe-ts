@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
   REPO_ROOT,
   Session,
@@ -27,17 +28,35 @@ import {
   verdictDetail,
   waitForLog,
   waitForVerdict,
+  requireBootstrap,
   type DriverConfig,
   type VerdictItem,
 } from "../../demo/production-change-driver";
+import { classifyFirst, type BeatObservation } from "../../demo/verdict-timing";
 
 const enabled = process.env.SENTINEL_PRODUCTION_CHANGE === "1";
 const repoRoot = REPO_ROOT;
 const peripheryBin = resolvePeripheryBin(process.env, repoRoot);
 const contract = loadContract(repoRoot);
 const SPECIFICATION_ID = contract.specification_id;
+/** The timing case's own database (#474 T5): a copy of the empty template. */
+const TIMING_DATABASE = "sentinel_timing";
 
 describe.skipIf(!enabled)("production-change CAT-1", () => {
+  let timingDatabase: { status: number | null; stderr: string } | undefined;
+  beforeAll(() => {
+    // Copied before any case writes: the migrated, still-empty database is
+    // the template, so the timing case starts on a new store with the same
+    // pinned Sequence Epochs the first case uses. Only the timing case
+    // asserts the copy, so a createdb failure cannot fail the first case.
+    const created = spawnSync(
+      "createdb",
+      ["-T", process.env.PGDATABASE ?? "postgres", TIMING_DATABASE],
+      { encoding: "utf8" },
+    );
+    timingDatabase = { status: created.status, stderr: created.stderr };
+  });
+
   it("promotes a Shadow Specification and shows Satisfy, Violate, and Inconclusive", async () => {
     expect(existsSync(peripheryBin), peripheryBin).toBe(true);
     const dashboardDir = process.env.SENTINEL_DASHBOARD_DIR;
@@ -353,6 +372,98 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         posted.push(postsOf(await step()));
       }
       expect(posted, JSON.stringify(posted)).toEqual(steps.map(() => [200]));
+    }
+  }, 90_000);
+
+  it("timing mode: each beat revision has a concrete trigger, and the close's ack read holds it (#474 T5)", async () => {
+    // Mechanics only, on the pinned clock with heartbeats off. A wall-clock
+    // run with 15 s heartbeats is classified per run; this case asserts no
+    // duration.
+    const dashboardDir = process.env.SENTINEL_DASHBOARD_DIR ?? "";
+    const contractText = readFileSync(
+      `${repoRoot}/docs/demo/production-change.md`,
+      "utf8",
+    );
+    const cfg: DriverConfig = {
+      repoRoot,
+      peripheryBin,
+      dashboardDir,
+      store: "postgres",
+      clock: {
+        kind: "pinned",
+        observationNanos: 1_700_000_001_000_000_000n,
+        reviewNanos: 1_700_000_000_000_000_000n,
+        producerNanos: 1_700_000_000_000_000_000n,
+      },
+      timing: true,
+      pgDatabase: TIMING_DATABASE,
+    };
+    expect(timingDatabase?.status, timingDatabase?.stderr).toBe(0);
+    const session = await Session.start(cfg);
+    try {
+      requireBootstrap(await bootstrap(session, contractText), contract);
+      const observed: BeatObservation[] = [];
+      const hook = (observation: BeatObservation) => {
+        observed.push(observation);
+      };
+      const valid = await runValidBeat(session, hook);
+      expect(valid.verdict.outcome).toBe("Satisfy");
+      expect(valid.verdict.authority).toBe("Authoritative");
+      const wrongTarget = await runWrongTargetBeat(session, hook);
+      expect(wrongTarget.verdict.outcome).toBe("Violate");
+      const stopBeat = await runStopApprovalBeat(
+        session,
+        {
+          approvalDeclared: () => undefined,
+          approvalExited: () => stop(session.roles.approval.proc),
+        },
+        hook,
+      );
+      expect(stopBeat.verdict.outcome).toBe("Inconclusive");
+      expect(observed.map((observation) => observation.beat)).toEqual([
+        "valid",
+        "wrong target",
+        "stop approval",
+      ]);
+      const earlier: string[] = [];
+      for (const { beat, revision, timing, trigger } of observed) {
+        expect(timing, `${beat} reply timing`).toBeDefined();
+        // The hypothesis is close for all three; any concrete trigger passes.
+        expect(
+          ["event-export", "close"],
+          `${beat}: ${String(trigger)}`,
+        ).toContain(trigger);
+        // Section 0: the export that formed it was evaluated synchronously,
+        // so the read after the close's ack lists the beat revision.
+        const closeRead = timing?.g_close;
+        expect(closeRead?.ok, `${beat} g_close`).toBe(true);
+        expect(
+          closeRead?.ok === true &&
+            closeRead.items.some(
+              (item) =>
+                item.id === revision.id && item.revision === revision.revision,
+            ),
+          `${beat}: g_close holds ${revision.id} revision ${revision.revision}`,
+        ).toBe(true);
+        const first =
+          timing === undefined ? undefined : classifyFirst(revision, timing);
+        if (first !== undefined && first.revision !== revision.revision) {
+          earlier.push(
+            `${beat}: revision ${first.revision} (${first.trigger}) had the outcome before revision ${revision.revision} (${String(trigger)})`,
+          );
+        }
+      }
+      // A logged observation, not an assertion. stdout, because vitest
+      // does not show a passing case's console.
+      process.stdout.write(
+        `${
+          earlier.length > 0
+            ? `timing: same-outcome earlier revision seen: ${earlier.join("; ")}`
+            : "timing: no beat showed a same-outcome earlier revision"
+        }; triggers ${observed.map((o) => `${o.beat}=${String(o.trigger)}`).join(", ")}\n`,
+      );
+    } finally {
+      await session.close();
     }
   }, 90_000);
 });

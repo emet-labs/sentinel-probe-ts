@@ -15,6 +15,13 @@
  * causal predecessor. No command carries an id, a sequence, an epoch or a
  * counter.
  *
+ * With `SENTINEL_DEMO_TIMING=1` (#474) the executor also stamps its own
+ * monotonic clock around each `execute` and `execute-unapproved` export and
+ * its closing completeness signal, and reads `GET /v1/verdicts` before the
+ * export, after its ack and after the close's ack. The reply then carries a
+ * `timing` object (`verdict-timing.ts`). Off, there is no stamp, no read
+ * and no `timing` key.
+ *
  * Importing this module is inert. {@link createRole} never exits the
  * process; only `main()`, which runs when this file is the entry point, does.
  * stdout is the reply channel: diagnostics go to stderr only. No signal or
@@ -79,6 +86,8 @@ import {
   type ProducerClock,
   type ReportState,
 } from "./role-sequence";
+import { timingSwitch } from "./role-env";
+import type { ReplyTiming, Snapshot, VerdictRef } from "./verdict-timing";
 
 /** The executor's bound on one approval request. A constant, not a setting. */
 export const APPROVAL_TIMEOUT_MS = 600_000;
@@ -223,6 +232,20 @@ interface Held {
   posts: number[];
 }
 
+/** Timing mode: the effect export's stamps (#474). */
+interface EmitStamps {
+  t_emit?: bigint;
+  t_emit_ack?: bigint;
+}
+
+/** Timing mode: the beat's closing completeness signal's stamps (#474). */
+interface CloseStamps {
+  t_close?: bigint;
+  t_close_ack?: bigint;
+  /** Sends between the recorded delivery and this close's own send. */
+  preceded?: number;
+}
+
 interface Stalled {
   sequenceEpoch: string;
   lastEmitted: string;
@@ -238,6 +261,10 @@ export interface RoleOptions {
   clock?: ProducerClock;
   /** Overrides the environment's heartbeat interval. */
   heartbeatMs?: number;
+  /** Overrides `SENTINEL_DEMO_TIMING` (#474). */
+  timing?: boolean;
+  /** The timing stamps' clock; default `process.hrtime.bigint`. Tests only. */
+  monotonic?: () => bigint;
   /** Diagnostics sink; default stderr. Never stdout. */
   diagnostics?: (line: string) => void;
 }
@@ -259,6 +286,8 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   const handle = contract.sources[role].application;
   const clock = options.clock ?? producerClockFromEnv(env);
   const intervalMs = options.heartbeatMs ?? heartbeatInterval(env);
+  const timingOn = options.timing ?? timingSwitch(env);
+  const monotonic = options.monotonic ?? (() => process.hrtime.bigint());
   const log =
     options.diagnostics ??
     ((line: string) => {
@@ -283,6 +312,18 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   const reservations = new Map<string, Reservation>();
   const approvalRequests = new Set<AbortController>();
   let deliveryLock: Promise<unknown> = Promise.resolve();
+  /**
+   * Timing mode's close flag (#474): set by the close's own `build`
+   * callback and read and cleared by the {@link send} that `PostQueue`
+   * makes right after that `build`, so a heartbeat queued ahead of the
+   * close never takes the close's stamps.
+   */
+  let timingClose: CloseStamps | undefined;
+  /**
+   * Timing mode: sends since the export was recorded as delivered, counted
+   * until the close's own send takes the count (#555 review N1).
+   */
+  let sendsSinceDelivered: number | undefined;
 
   const inner = createFilterStore();
   const filterStore: FilterStore = {
@@ -302,8 +343,17 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
 
   async function send(body: Uint8Array): Promise<number> {
     const filterEpoch = builtFilterEpoch.toString();
+    const stamps = timingClose;
+    timingClose = undefined;
+    if (stamps !== undefined) {
+      stamps.preceded = sendsSinceDelivered ?? 0;
+      sendsSinceDelivered = undefined;
+    } else if (sendsSinceDelivered !== undefined) {
+      sendsSinceDelivered += 1;
+    }
     let status = 0;
     try {
+      if (stamps !== undefined) stamps.t_close = monotonic();
       const response = await fetch(`${String(base)}/v1/logs`, {
         method: "POST",
         headers: {
@@ -313,6 +363,7 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
         body: Buffer.from(body),
         signal: shutdown.signal,
       });
+      if (stamps !== undefined) stamps.t_close_ack = monotonic();
       const text = await response.text();
       status = response.status;
       if (status !== 200) {
@@ -349,6 +400,56 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
 
   async function postDeclaration(): Promise<number> {
     return (await queue.enqueue(signalBytes)) ?? 0;
+  }
+
+  /** The beat's close in timing mode: its `build` sets {@link timingClose}. */
+  async function postTimedClose(stamps: CloseStamps): Promise<number> {
+    return (
+      (await queue.enqueue(() => {
+        const bytes = signalBytes();
+        timingClose = stamps;
+        return bytes;
+      })) ?? 0
+    );
+  }
+
+  /**
+   * One timing-mode `GET /v1/verdicts`: every listed Verdict whose Binding
+   * names `workflow`, and how many were listed. Never throws.
+   */
+  async function verdictSnapshot(workflow: string): Promise<Snapshot> {
+    try {
+      const response = await fetch(`${String(base)}/v1/verdicts`, {
+        signal: shutdown.signal,
+      });
+      const text = await response.text();
+      if (response.status !== 200) {
+        return {
+          ok: false,
+          error: `GET /v1/verdicts returned ${String(response.status)}`,
+        };
+      }
+      const listed = record(JSON.parse(text)).items;
+      if (!Array.isArray(listed)) {
+        return { ok: false, error: "GET /v1/verdicts listed no items" };
+      }
+      const items: VerdictRef[] = [];
+      for (const value of listed) {
+        const item = record(value);
+        const binding = String(item.binding);
+        if (binding.split("|").includes(`workflow=${workflow}`)) {
+          items.push({
+            id: String(item.id),
+            revision: String(item.revision),
+            outcome: String(item.outcome),
+            authority: String(item.authority),
+          });
+        }
+      }
+      return { ok: true, listed: listed.length, items };
+    } catch (error) {
+      return { ok: false, error: message(error) };
+    }
   }
 
   const heartbeat = new Heartbeat({
@@ -461,8 +562,9 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   function exportEvents(
     events: PlannedEvent[],
     expect: "new" | "duplicate" = "new",
+    stamps?: EmitStamps,
   ): Promise<Delivery> {
-    const run = deliveryLock.then(() => exportNow(events, expect));
+    const run = deliveryLock.then(() => exportNow(events, expect, stamps));
     deliveryLock = run.catch(() => undefined);
     return run;
   }
@@ -470,6 +572,7 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   async function exportNow(
     events: PlannedEvent[],
     expect: "new" | "duplicate",
+    stamps: EmitStamps | undefined,
   ): Promise<Delivery> {
     const sentinelBaseUrl = requireConnected();
     const dropped: string[] = [];
@@ -490,6 +593,10 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
           startTime: hrTime(event.start),
         });
         try {
+          // The first end call triggers the OTLP send (SimpleSpanProcessor).
+          if (stamps !== undefined && stamps.t_emit === undefined) {
+            stamps.t_emit = monotonic();
+          }
           exported.end(hrTime(event.start + EVENT_LENGTH_NANOS));
         } catch (error) {
           failure = `the Probe refused ${event.eventId}: ${message(error)}`;
@@ -497,6 +604,7 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
       }
       try {
         await probe.flush();
+        if (stamps !== undefined) stamps.t_emit_ack = monotonic();
       } catch (error) {
         failure ??= `export failed: ${message(error)}`;
       }
@@ -559,6 +667,11 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     if (!delivery.delivered) {
       return { delivery, posts: [] };
     }
+    recordDelivered(events);
+    return { delivery, posts: [await postDeclaration()] };
+  }
+
+  function recordDelivered(events: PlannedEvent[]): void {
     for (const event of events) {
       sequence.delivered(event.epoch, event.sequence);
     }
@@ -566,14 +679,65 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     if (last !== undefined) {
       lastDelivered = { event: last };
     }
-    return { delivery, posts: [await postDeclaration()] };
+  }
+
+  /**
+   * {@link deliverAndClose} for one executor beat, in timing mode or not.
+   * With timing on: `g_pre`, the export stamped `t_emit` and `t_emit_ack`,
+   * `g_emit`, the close stamped `t_close` and `t_close_ack`, then `g_close`.
+   */
+  async function deliverBeat(
+    events: PlannedEvent[],
+    workflow: string,
+  ): Promise<{
+    delivery: Delivery;
+    posts: number[];
+    timing?: ReplyTiming;
+  }> {
+    if (!timingOn) {
+      return deliverAndClose(events);
+    }
+    const emit: EmitStamps = {};
+    const close: CloseStamps = {};
+    const timing: ReplyTiming = {
+      export_delivered: false,
+      close_status: null,
+      t_emit: null,
+      t_emit_ack: null,
+      t_close: null,
+      t_close_ack: null,
+      g_pre: await verdictSnapshot(workflow),
+      g_emit: null,
+      g_close: null,
+      close_preceded: null,
+    };
+    const finish = (): ReplyTiming => ({
+      ...timing,
+      t_emit: emit.t_emit?.toString() ?? null,
+      t_emit_ack: emit.t_emit_ack?.toString() ?? null,
+      t_close: close.t_close?.toString() ?? null,
+      t_close_ack: close.t_close_ack?.toString() ?? null,
+      close_preceded: close.preceded ?? null,
+    });
+    const delivery = await exportEvents(events, "new", emit);
+    timing.export_delivered = delivery.delivered;
+    if (!delivery.delivered) {
+      return { delivery, posts: [], timing: finish() };
+    }
+    timing.g_emit = await verdictSnapshot(workflow);
+    recordDelivered(events);
+    sendsSinceDelivered = 0;
+    const status = await postTimedClose(close);
+    timing.close_status = status;
+    timing.g_close = await verdictSnapshot(workflow);
+    return { delivery, posts: [status], timing: finish() };
   }
 
   function eventReply(
     cmd: string,
     event: PlannedEvent,
     identity: string,
-    outcome: { delivery: Delivery; posts: number[] },
+    outcome: { delivery: Delivery; posts: number[]; timing?: ReplyTiming },
   ): Record<string, unknown> {
     const ok =
       outcome.delivery.delivered &&
@@ -597,6 +761,7 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
               error: `a completeness post was refused: ${JSON.stringify(outcome.posts)}`,
             }
         : { error: outcome.delivery.reason }),
+      ...(outcome.timing === undefined ? {} : { timing: outcome.timing }),
     };
   }
 
@@ -949,7 +1114,9 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     const event = plan(contract.effect_kind, reservation, identity, {
       parentEventId,
     });
-    const outcome = await delivering(() => deliverAndClose([event]));
+    const outcome = await delivering(() =>
+      deliverBeat([event], command.workflow),
+    );
     if (outcome.delivery.delivered) {
       reservations.delete(command.workflow);
     }
@@ -978,7 +1145,7 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
         };
       }
       const event = plan(contract.effect_kind, slot, executed);
-      const outcome = await deliverAndClose([event]);
+      const outcome = await deliverBeat([event], identity.workflow);
       if (outcome.delivery.delivered) {
         reservations.delete(identity.workflow);
       }

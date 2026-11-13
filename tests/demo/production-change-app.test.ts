@@ -62,6 +62,10 @@ interface FakePeriphery {
   traces: Buffer[];
   onLog: (post: LogPost, index: number) => LogAnswer;
   onTrace: (body: Buffer) => Buffer;
+  /** The canned `GET /v1/verdicts` body (#474 T4). */
+  verdicts: unknown;
+  /** Runs inside each `GET /v1/verdicts`, before it answers. */
+  onVerdicts: () => Promise<void> | void;
   close(): Promise<void>;
 }
 
@@ -107,10 +111,19 @@ async function fakePeriphery(): Promise<FakePeriphery> {
     traces: [],
     onLog: () => 200,
     onTrace: () => Buffer.alloc(0),
+    verdicts: { items: [] },
+    onVerdicts: () => undefined,
     close: () => Promise.resolve(),
   };
   const server = createServer((request, response) => {
     void readAll(request).then(async (body) => {
+      if (request.url === "/v1/verdicts" && request.method === "GET") {
+        fake.timeline.push("verdicts");
+        await fake.onVerdicts();
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify(fake.verdicts));
+        return;
+      }
       if (request.url === "/v1/logs") {
         const [log] = decodeProbeLogExport(body);
         if (log === undefined || log.body.kind !== "bytes") {
@@ -237,13 +250,22 @@ afterAll(() => {
 
 async function start(
   role: Role,
-  options: { heartbeatMs?: number; diagnostics?: string[] } = {},
+  options: {
+    heartbeatMs?: number;
+    diagnostics?: string[];
+    timing?: boolean;
+    monotonic?: () => bigint;
+  } = {},
 ): Promise<RoleInstance> {
   const instance = await createRole({
     role,
     clock: { nowNanos: () => PIN },
     heartbeatMs: options.heartbeatMs ?? 0,
     diagnostics: (line) => options.diagnostics?.push(line),
+    ...(options.timing === undefined ? {} : { timing: options.timing }),
+    ...(options.monotonic === undefined
+      ? {}
+      : { monotonic: options.monotonic }),
   });
   roles.push(instance);
   return instance;
@@ -381,6 +403,8 @@ function resetPeriphery(): void {
   periphery.traces.length = 0;
   periphery.onLog = () => 200;
   periphery.onTrace = () => Buffer.alloc(0);
+  periphery.verdicts = { items: [] };
+  periphery.onVerdicts = () => undefined;
 }
 
 describe("production-change role (in process, against a fake periphery)", () => {
@@ -872,6 +896,251 @@ describe("production-change role (in process, against a fake periphery)", () => 
         decl(post.signal).startsWith(`${E0.toString()}:1/0@`),
       ),
     ).toBe(true);
+  });
+
+  describe("timing switch (#474 T4)", () => {
+    const VERDICTS = {
+      items: [
+        {
+          id: "verdict-valid",
+          revision: "2",
+          outcome: "Satisfy",
+          authority: "Authoritative",
+          specification_id: contract.specification_id,
+          binding:
+            "actor=agent.remediation|target=service/payments|operation=deploy|parameters=image=payments:2|workflow=change-valid",
+        },
+        {
+          id: "verdict-other",
+          revision: "1",
+          outcome: "Violate",
+          authority: "Provisional",
+          specification_id: contract.specification_id,
+          binding: "actor=a|workflow=change-valid-other",
+        },
+      ],
+    };
+    const VALID_CLOSE = `logs ${E0.toString()}:1/1@2`;
+
+    /** A monotonic clock that counts its reads: 1, 2, 3, ... */
+    function counter(onRead?: () => void): {
+      read: () => bigint;
+      reads: () => number;
+    } {
+      let reads = 0;
+      return {
+        read: () => {
+          onRead?.();
+          reads += 1;
+          return BigInt(reads);
+        },
+        reads: () => reads,
+      };
+    }
+
+    async function approvedExecutor(options: {
+      timing: boolean;
+      monotonic: () => bigint;
+      heartbeatMs?: number;
+    }): Promise<RoleInstance> {
+      const stub = await approvalStub();
+      const executor = await start("executor", options);
+      await connected(executor, { approvalUrl: stub.url });
+      expect(
+        await ask(executor, { cmd: "request-approval", ...IDENTITY }),
+      ).toMatchObject({ ok: true, posts: [] });
+      periphery.verdicts = VERDICTS;
+      periphery.timeline.length = 0;
+      return executor;
+    }
+
+    it("off: no timing key, no monotonic read and no GET", async () => {
+      const clock = counter();
+      const executor = await approvedExecutor({
+        timing: false,
+        monotonic: clock.read,
+      });
+      const executed = await ask(executor, {
+        cmd: "execute",
+        workflow: "change-valid",
+      });
+      expect(executed).toMatchObject({ ok: true, posts: [200] });
+      expect("timing" in executed).toBe(false);
+      const unapproved = await ask(executor, {
+        cmd: "execute-unapproved",
+        ...IDENTITY,
+        workflow: "change-unapproved",
+      });
+      expect(unapproved).toMatchObject({ ok: true });
+      expect("timing" in unapproved).toBe(false);
+      expect(periphery.timeline).not.toContain("verdicts");
+      expect(clock.reads()).toBe(0);
+    });
+
+    it("on: g_pre, the trace export, g_emit, the close and g_close, in that order, each stamp in its place", async () => {
+      const clock = counter(() => periphery.timeline.push("stamp"));
+      const executor = await approvedExecutor({
+        timing: true,
+        monotonic: clock.read,
+      });
+      const executed = await ask(executor, {
+        cmd: "execute",
+        workflow: "change-valid",
+      });
+      expect(executed).toMatchObject({ ok: true, posts: [200] });
+      // Every GET sits outside both timed intervals: t_emit after g_pre,
+      // t_emit_ack before g_emit, and the close's stamps around its post.
+      expect(periphery.timeline).toEqual([
+        "verdicts",
+        "stamp",
+        "traces",
+        "stamp",
+        "verdicts",
+        "stamp",
+        VALID_CLOSE,
+        "stamp",
+        "verdicts",
+      ]);
+      const snapshot = {
+        ok: true,
+        listed: 2,
+        items: [
+          {
+            id: "verdict-valid",
+            revision: "2",
+            outcome: "Satisfy",
+            authority: "Authoritative",
+          },
+        ],
+      };
+      expect(executed.timing).toEqual({
+        export_delivered: true,
+        close_status: 200,
+        t_emit: "1",
+        t_emit_ack: "2",
+        t_close: "3",
+        t_close_ack: "4",
+        g_pre: snapshot,
+        g_emit: snapshot,
+        g_close: snapshot,
+        close_preceded: 0,
+      });
+      periphery.timeline.length = 0;
+      const unapproved = await ask(executor, {
+        cmd: "execute-unapproved",
+        ...IDENTITY,
+        workflow: "change-unapproved",
+      });
+      expect(unapproved).toMatchObject({ ok: true });
+      expect(
+        periphery.timeline.filter((entry) => entry === "verdicts"),
+      ).toHaveLength(3);
+      expect(unapproved.timing).toMatchObject({
+        t_emit: "5",
+        t_emit_ack: "6",
+        t_close: "7",
+        t_close_ack: "8",
+        g_close: { ok: true, listed: 2, items: [] },
+      });
+    });
+
+    it("on: posts queued ahead of the close never take its stamps, and the close's stamps exclude the queue wait", async () => {
+      const clock = counter(() => periphery.timeline.push("stamp"));
+      const executor = await approvedExecutor({
+        timing: true,
+        monotonic: clock.read,
+        heartbeatMs: 40,
+      });
+      let release: (status: number) => void = () => undefined;
+      let hung = false;
+      periphery.onLog = () => {
+        if (hung) return 200;
+        hung = true;
+        return new Promise<number>((resolve) => {
+          release = resolve;
+        });
+      };
+      await waitFor("a hung heartbeat", () => hung);
+      // A new Filter epoch while the heartbeat hangs: its acknowledgement is
+      // a non-null post queued ahead of the close.
+      await pushFilter(executor, 3n);
+      const pending = ask(executor, {
+        cmd: "execute",
+        workflow: "change-valid",
+      });
+      await waitFor(
+        "g_emit behind the hung heartbeat",
+        () =>
+          periphery.timeline.filter((entry) => entry === "verdicts").length >=
+          2,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      periphery.timeline.push("release");
+      release(200);
+      const executed = await pending;
+      expect(executed).toMatchObject({ ok: true, posts: [200] });
+      const timeline = periphery.timeline;
+      const released = timeline.indexOf("release");
+      const stamps = timeline.flatMap((entry, index) =>
+        entry === "stamp" ? [index] : [],
+      );
+      expect(stamps).toHaveLength(4);
+      const [emit, emitAck, close, closeAck] = stamps;
+      // The export's stamps came before the release; the close's after it.
+      expect(emitAck ?? Infinity).toBeLessThan(released);
+      expect(emit ?? Infinity).toBeLessThan(emitAck ?? 0);
+      const posts = timeline.flatMap((entry, index) =>
+        index > released && entry.startsWith("logs ") ? [index] : [],
+      );
+      expect(posts.length).toBeGreaterThanOrEqual(2);
+      const [acknowledgement, closePost] = posts;
+      // The Filter acknowledgement went first, outside the close's stamps;
+      // the close's stamps bracket exactly the second post.
+      expect(close ?? 0).toBeGreaterThan(acknowledgement ?? Infinity);
+      expect(timeline.slice((close ?? 0) + 1, closeAck)).toEqual([
+        timeline[closePost ?? 0],
+      ]);
+      expect(timeline[closePost ?? 0]).toBe(`logs ${E0.toString()}:1/1@3`);
+      // The hung heartbeat was posted before any stamp.
+      const heartbeat = timeline.findIndex((entry) =>
+        entry.startsWith(`logs ${E0.toString()}:1/0@2`),
+      );
+      expect(heartbeat).toBeGreaterThanOrEqual(0);
+      expect(heartbeat).toBeLessThan(emit ?? 0);
+      // The acknowledgement declared the delivered slot before the close:
+      // the run is discarded as close-preceded.
+      expect(executed.timing).toMatchObject({
+        t_close: "3",
+        t_close_ack: "4",
+        close_status: 200,
+        close_preceded: 1,
+      });
+    });
+
+    it("a Filter acknowledgement sent during g_emit does not count as preceding the close", async () => {
+      const executor = await approvedExecutor({
+        timing: true,
+        monotonic: counter().read,
+      });
+      let reads = 0;
+      periphery.onVerdicts = async () => {
+        reads += 1;
+        // The second read is g_emit: delivery is not recorded yet, so the
+        // acknowledgement is built with the old declaration.
+        if (reads !== 2) return;
+        await pushFilter(executor, 3n);
+        await waitFor("the Filter acknowledgement", () =>
+          periphery.timeline.some((entry) => entry.endsWith("@3")),
+        );
+      };
+      const executed = await ask(executor, {
+        cmd: "execute",
+        workflow: "change-valid",
+      });
+      expect(executed).toMatchObject({ ok: true, posts: [200] });
+      expect(reads).toBe(3);
+      expect(executed.timing).toMatchObject({ close_preceded: 0 });
+    });
   });
 
   it("close() is bounded with a stalled request and a hung /v1/logs", async () => {

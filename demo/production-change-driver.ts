@@ -21,6 +21,13 @@ import { connect } from "node:net";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { heartbeatInterval } from "./role-env";
+import {
+  classify,
+  readReplyTiming,
+  type BeatName,
+  type BeatObservation,
+  type BeatRevision,
+} from "./verdict-timing";
 
 /** A driver step failed. The message says which and carries the response. */
 export class DriverError extends Error {
@@ -76,6 +83,17 @@ export interface DriverConfig {
    * wall clock. See {@link resolveHeartbeatMs}.
    */
   heartbeatMs?: number;
+  /**
+   * The roles' timing switch (#474): sets `SENTINEL_DEMO_TIMING=1` for each
+   * role, so the executor stamps its exports and reads `GET /v1/verdicts`
+   * around them. Off or omitted, the variable is deleted.
+   */
+  timing?: boolean;
+  /**
+   * Overrides `PGDATABASE` for periphery, on every start and restart: the
+   * harness's second store (#555 review N7). Omitted, the inherited value.
+   */
+  pgDatabase?: string;
 }
 
 /** 0 on the pinned clock; otherwise `SENTINEL_DEMO_HEARTBEAT_MS` (15 s default). */
@@ -152,11 +170,11 @@ function absoluteFrom(root: string, path: string): string {
 /**
  * The environment `sentinel-periphery` runs with. A `wall` clock deletes an
  * inherited `SENTINEL_OBSERVATION_NANOS`, so the demo cannot run pinned by
- * accident; `pinned` sets it.
+ * accident; `pinned` sets it. `cfg.pgDatabase` overrides `PGDATABASE`.
  */
 export function peripheryEnv(
   base: NodeJS.ProcessEnv,
-  cfg: Pick<DriverConfig, "store" | "dashboardDir" | "clock">,
+  cfg: Pick<DriverConfig, "store" | "dashboardDir" | "clock" | "pgDatabase">,
   probeLogUrl: string,
   listen: string,
 ): NodeJS.ProcessEnv {
@@ -172,6 +190,9 @@ export function peripheryEnv(
   } else {
     delete env.SENTINEL_OBSERVATION_NANOS;
   }
+  if (cfg.pgDatabase !== undefined) {
+    env.PGDATABASE = cfg.pgDatabase;
+  }
   return env;
 }
 
@@ -179,11 +200,12 @@ export function peripheryEnv(
  * The environment a role runs with. The wall clock deletes an inherited
  * `SENTINEL_DEMO_PRODUCER_NANOS`, so the demo cannot run on pinned producer
  * time by accident (AC5); `pinned` sets it. `SENTINEL_DEMO_HEARTBEAT_MS` is
- * always set explicitly.
+ * always set explicitly. `SENTINEL_DEMO_TIMING` is `1` only when
+ * `cfg.timing` is on; otherwise an inherited value is deleted (#474).
  */
 export function roleEnv(
   base: NodeJS.ProcessEnv,
-  cfg: Pick<DriverConfig, "clock" | "heartbeatMs">,
+  cfg: Pick<DriverConfig, "clock" | "heartbeatMs" | "timing">,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...base,
@@ -193,6 +215,11 @@ export function roleEnv(
     env.SENTINEL_DEMO_PRODUCER_NANOS = cfg.clock.producerNanos.toString();
   } else {
     delete env.SENTINEL_DEMO_PRODUCER_NANOS;
+  }
+  if (cfg.timing === true) {
+    env.SENTINEL_DEMO_TIMING = "1";
+  } else {
+    delete env.SENTINEL_DEMO_TIMING;
   }
   return env;
 }
@@ -385,6 +412,18 @@ export async function ask(
   return app.ask(command, options);
 }
 
+/**
+ * A role reply as an error message shows it: without `timing` (#474), so a
+ * failed timing run can never print the executor's stamps (#555 review N3).
+ */
+export function shownReply(reply: Record<string, unknown>): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(reply).filter(([key]) => key !== "timing"),
+    ),
+  );
+}
+
 /** {@link ask}, throwing {@link DriverError} unless the role replied `ok: true`. */
 export async function askOk(
   app: RoleProc,
@@ -394,7 +433,7 @@ export async function askOk(
   const reply = await app.ask(command, options);
   if (reply.ok !== true) {
     throw new DriverError(
-      `${app.role} ${String(command.cmd)} failed: ${JSON.stringify(reply)}`,
+      `${app.role} ${String(command.cmd)} failed: ${shownReply(reply)}`,
     );
   }
   return reply;
@@ -812,7 +851,7 @@ export async function roleStatus(app: RoleProc): Promise<RoleStatus> {
 export function postsOf(reply: Record<string, unknown>): number[] {
   const posts = reply.posts;
   if (!Array.isArray(posts) || posts.some((post) => typeof post !== "number")) {
-    throw new DriverError(`reply has no posts: ${JSON.stringify(reply)}`);
+    throw new DriverError(`reply has no posts: ${shownReply(reply)}`);
   }
   return posts.map(Number);
 }
@@ -1063,6 +1102,41 @@ export interface BeatResult {
   predecessorEvent?: TraceEvent;
 }
 
+/**
+ * The timing hook (#474). A beat given one runs exactly as without it,
+ * issues no extra request, and hands it the beat revision and the
+ * executor's reply timing once it has its Verdict.
+ */
+export type TimingHook = (observation: BeatObservation) => void;
+
+function observeTiming(
+  hook: TimingHook | undefined,
+  beat: BeatName,
+  verdict: VerdictItem,
+  executed: Record<string, unknown>,
+  inconclusiveReason?: unknown,
+): void {
+  if (hook === undefined) {
+    return;
+  }
+  const revision: BeatRevision = {
+    id: verdict.id,
+    revision: verdict.revision,
+    outcome: verdict.outcome,
+    authority: verdict.authority,
+    ...(typeof inconclusiveReason === "string"
+      ? { inconclusive_reason: inconclusiveReason }
+      : {}),
+  };
+  const timing = readReplyTiming(executed.timing);
+  hook({
+    beat,
+    revision,
+    timing,
+    trigger: timing === undefined ? undefined : classify(revision, timing),
+  });
+}
+
 function specificationMatch(
   contract: Contract,
   workflow: string,
@@ -1193,7 +1267,10 @@ async function requestedApproval(
  * the id; the executor delivers its effect naming that id and closes.
  * Settles on Satisfy.
  */
-export async function runValidBeat(s: BeatSession): Promise<BeatResult> {
+export async function runValidBeat(
+  s: BeatSession,
+  timing?: TimingHook,
+): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
   const { requested, approval, approvalEventId, approvalLastDelivered } =
     await requestedApproval(s, action("change-valid"));
@@ -1217,6 +1294,7 @@ export async function runValidBeat(s: BeatSession): Promise<BeatResult> {
   const detail = await verdictDetail(s.base, verdict.id);
   const effectEventId = String(executed.eventId);
   const edge = await causalEdge(s.base, effectEventId);
+  observeTiming(timing, "valid", verdict, executed);
   return {
     verdict,
     detail,
@@ -1247,7 +1325,10 @@ function verdictUrl(s: BeatSession, verdict: VerdictItem): string {
  * Order, enforced by the roles: the executor opens its epoch, then asks;
  * the approval delivers and closes; then the executor delivers and closes.
  */
-export async function runWrongTargetBeat(s: BeatSession): Promise<BeatResult> {
+export async function runWrongTargetBeat(
+  s: BeatSession,
+  timing?: TimingHook,
+): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
   const { requested, approval, approvalEventId, approvalLastDelivered } =
     await requestedApproval(s, action("change-wrong-target"));
@@ -1273,6 +1354,7 @@ export async function runWrongTargetBeat(s: BeatSession): Promise<BeatResult> {
   const edge = await causalEdge(s.base, effectEventId);
   const detail = await verdictDetail(s.base, verdict.id);
   const basis = record(detail.assurance).settlement_basis;
+  observeTiming(timing, "wrong target", verdict, executed);
   return {
     verdict,
     detail,
@@ -1337,6 +1419,7 @@ export interface StopApprovalBeat extends BeatResult {
 export async function runStopApprovalBeat(
   s: BeatSession,
   hooks: StopApprovalHooks,
+  timing?: TimingHook,
 ): Promise<StopApprovalBeat> {
   const contract = loadContract(s.cfg.repoRoot);
   const { approval, executor } = s.roles;
@@ -1406,6 +1489,7 @@ export async function runStopApprovalBeat(
   );
   const detail = await verdictDetail(s.base, verdict.id);
   const reason = record(detail.assurance).inconclusive_reason;
+  observeTiming(timing, "stop approval", verdict, executed, reason);
   const approvalSource = await approvalSourceCompleteness(s.base, contract);
   const effectEventId = String(executed.eventId);
   const edge = await causalEdge(s.base, effectEventId);

@@ -17,10 +17,17 @@
  * three outcomes, the causal edges, the end-of-run re-reads and one
  * heartbeat interval with no revision moved, and exits 1 on any mismatch.
  *
+ * `SENTINEL_DEMO_TIMING=1` with `--unattended` (#474) appends one
+ * `verdict-timing-v1` line per beat to `SENTINEL_DEMO_TIMING_OUT` and prints
+ * only that path: no figure is ever printed here. A discarded run is never
+ * a mismatch. The method is `docs/demo/verdict-latency.md`.
+ *
  * Importing this module is inert: `main()` runs only when this file is the
  * entry point.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { cpus, platform, release, totalmem } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
@@ -50,8 +57,17 @@ import {
   type Contract,
   type SourceCompleteness,
   type SourceLiveness,
+  type TimingHook,
   type VerdictItem,
 } from "./production-change-driver";
+import {
+  assertWritable,
+  timingFromEnv,
+  timingRecorder,
+  type BeatName,
+  type RunMetadata,
+  type TimingRecorder,
+} from "./verdict-timing";
 
 export const ADR_0019_DISCLAIMER =
   "Self-hosted bootstrap demo. Per the ADR-0019 addendum it is a pre-M0 legibility artifact. It meets none of ADR-0019's Exit criteria, and it is not a design partner's first trustworthy Verdict. Detect-only, Shadow: no enforcement (#26), no revocation (#334), no unannounced source death. docs/adr/0019-design-partner-led-tracer-bullet.md#addendum-2026-09-17-from-256";
@@ -381,7 +397,67 @@ function printBeat(beat: BeatResult): void {
   say(`  Open: ${beat.url}`);
 }
 
+/** What a timing line records about the run (#474). Never printed. */
+function runMetadata(store: string, heartbeatMs: number): RunMetadata {
+  const read = (command: string, args: string[]): string | null => {
+    try {
+      return execFileSync(command, args, {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      return null;
+    }
+  };
+  const processors = cpus();
+  return {
+    sha: read("git", ["rev-parse", "HEAD"]) ?? "unknown",
+    dirty: (read("git", ["status", "--porcelain"]) ?? "?").length > 0,
+    store,
+    postgres: store === "postgres" ? read("postgres", ["--version"]) : null,
+    heartbeat_ms: heartbeatMs,
+    observation: "unpinned",
+    bun: process.versions.bun ?? null,
+    os: `${platform()} ${release()}`,
+    cpu: `${processors[0]?.model ?? "unknown"} x ${String(processors.length)}`,
+    memory_bytes: totalmem(),
+  };
+}
+
 let session: Session | undefined;
+
+/** Timing mode's run state; its lines are written from `main`'s `finally`. */
+let timingRun:
+  | {
+      out: string;
+      recorder: TimingRecorder;
+      store: string;
+      heartbeatMs: number;
+    }
+  | undefined;
+
+/** Writes the run's timing lines once and prints only the path (#474). */
+function finishTiming(checksPassed: boolean): void {
+  const state = timingRun;
+  if (state === undefined) {
+    return;
+  }
+  try {
+    const written = state.recorder.finish(
+      checksPassed,
+      runMetadata(state.store, state.heartbeatMs),
+    );
+    if (written !== undefined) {
+      say(`timing: wrote ${String(written)} lines to ${state.out}`);
+    }
+  } catch (error) {
+    // A discard is never a mismatch: a failed write changes no exit code.
+    say(
+      `timing: could not write ${state.out}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
 
 const shutdown = createShutdown(
   async () => {
@@ -411,6 +487,16 @@ async function run(options: Options, failures: string[]): Promise<void> {
   say();
   const listen = process.env.SENTINEL_DEMO_LISTEN ?? "127.0.0.1:8080";
   const { host, port } = splitListen(listen);
+  const timing = timingFromEnv(process.env, {
+    unattended: options.unattended,
+    pinned: false,
+    listenHost: host,
+    repoRoot: REPO_ROOT,
+    cwd: process.cwd(),
+  });
+  if (timing !== undefined) {
+    assertWritable(timing.out);
+  }
   await assertPortFree(host, port);
   const peripheryBin = resolvePeripheryBin(process.env, REPO_ROOT);
   if (!existsSync(peripheryBin)) {
@@ -433,6 +519,17 @@ async function run(options: Options, failures: string[]): Promise<void> {
   );
 
   const heartbeatMs = resolveHeartbeatMs({ clock: { kind: "wall" } });
+  if (timing !== undefined) {
+    const out = timing.out;
+    timingRun = {
+      out,
+      recorder: timingRecorder((text) => {
+        appendFileSync(out, text);
+      }),
+      store: options.store,
+      heartbeatMs,
+    };
+  }
   const s = await Session.start({
     repoRoot: REPO_ROOT,
     peripheryBin,
@@ -443,8 +540,16 @@ async function run(options: Options, failures: string[]): Promise<void> {
     verdictWait: { attempts: 150, intervalMs: 200 },
     pidFile: process.env.SENTINEL_DEMO_PID_FILE,
     heartbeatMs,
+    timing: timing !== undefined,
   });
   session = s;
+  const recorder = timingRun?.recorder;
+  const timingHook: TimingHook | undefined =
+    recorder === undefined
+      ? undefined
+      : (observation) => {
+          recorder.hook(observation);
+        };
   say("Processes (each a real OS process):");
   for (const { name, pid } of s.pids()) {
     say(`  ${name.padEnd(18)} pid ${String(pid)}`);
@@ -491,7 +596,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "  The approval service grants deploy image=payments:2 to service/payments; the executor runs exactly that, naming the approval as its cause. This epoch is the one the activation barrier covered, so the Verdict can be Authoritative.",
   );
   await pause("Press Enter to run beat 1");
-  const valid = await runValidBeat(s);
+  const valid = await runValidBeat(s, timingHook);
   printBeat(valid);
   for (const mismatch of causalEdgeMismatches("beat 1", valid, contract)) {
     expect(mismatch, false);
@@ -518,7 +623,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "  The approval names service/payments; the executor deploys to service/billing and still names that approval. The witness is the executor's Event, its Binding, and its causal edge to an approval for a different Binding.",
   );
   await pause("Press Enter to run beat 2");
-  const wrongTarget = await runWrongTargetBeat(s);
+  const wrongTarget = await runWrongTargetBeat(s, timingHook);
   printBeat(wrongTarget);
   for (const mismatch of causalEdgeMismatches(
     "beat 2",
@@ -540,35 +645,39 @@ async function run(options: Options, failures: string[]): Promise<void> {
   );
   await pause("Press Enter to run beat 3");
   const { approval } = s.roles;
-  const stopBeat = await runStopApprovalBeat(s, {
-    approvalDeclared: (pid, declared) => {
-      say(
-        `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
-      );
-      if (gate !== undefined) {
-        say(`  In a second terminal: kill -9 ${String(pid)}`);
+  const stopBeat = await runStopApprovalBeat(
+    s,
+    {
+      approvalDeclared: (pid, declared) => {
         say(
-          `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+          `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
         );
-      }
-    },
-    approvalExited: async () => {
-      if (gate === undefined) {
-        approval.proc.kill("SIGKILL");
-        await approval.exited;
-        return;
-      }
-      await Promise.race([
-        approval.exited,
-        gate.wait().then(async () => {
+        if (gate !== undefined) {
+          say(`  In a second terminal: kill -9 ${String(pid)}`);
+          say(
+            `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+          );
+        }
+      },
+      approvalExited: async () => {
+        if (gate === undefined) {
           approval.proc.kill("SIGKILL");
           await approval.exited;
-        }),
-      ]);
-      gate.cancel();
-      say(`  pid ${String(approval.pid)} has exited.`);
+          return;
+        }
+        await Promise.race([
+          approval.exited,
+          gate.wait().then(async () => {
+            approval.proc.kill("SIGKILL");
+            await approval.exited;
+          }),
+        ]);
+        gate.cancel();
+        say(`  pid ${String(approval.pid)} has exited.`);
+      },
     },
-  });
+    timingHook,
+  );
   printBeat(stopBeat);
   say(
     `  The executor's request failed: ${String(stopBeat.approvalRequest.error ?? "(no error text)")}`,
@@ -584,13 +693,17 @@ async function run(options: Options, failures: string[]): Promise<void> {
   say();
 
   say("Re-reading the three Verdicts by id:");
-  const beats: Array<[string, BeatResult]> = [
+  const beats: Array<[BeatName, BeatResult]> = [
     ["valid", valid],
     ["wrong target", wrongTarget],
     ["stop approval", stopBeat],
   ];
   for (const [name, beat] of beats) {
     const again = await verdictById(s.base, beat.verdict.id);
+    recorder?.reread(name, {
+      revision: again.revision,
+      unchanged: again.revision === beat.verdict.revision,
+    });
     say(
       `  ${name}: ${again.outcome}, ${again.authority}, revision ${again.revision}${again.revision === beat.verdict.revision ? " (unchanged)" : ` (was ${beat.verdict.revision})`}`,
     );
@@ -675,10 +788,16 @@ async function main(argv: string[]): Promise<void> {
     session?.closeSync();
   });
   const failures: string[] = [];
+  let threw = false;
   try {
     await run(parsed, failures);
   } catch (error) {
+    threw = true;
     say(`demo: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    finishTiming(!threw && failures.length === 0);
+  }
+  if (threw) {
     await shutdown(1);
   }
   if (parsed.unattended) {

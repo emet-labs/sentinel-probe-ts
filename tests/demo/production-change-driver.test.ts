@@ -21,12 +21,14 @@ import {
 import {
   DriverError,
   REPO_ROOT,
+  askOk,
   assertDriverPost,
   assertPortFree,
   bootstrap,
   loadContract,
   peripheryEnv,
   postRaw,
+  postsOf,
   requireBootstrap,
   resolvePeripheryBin,
   reviewBody,
@@ -39,7 +41,9 @@ import {
   type BootstrapSession,
   type RoleProc,
   type SourceLiveness,
+  type TimingHook,
 } from "../../demo/production-change-driver";
+import type { BeatObservation } from "../../demo/verdict-timing";
 import { parseCommand, type Role } from "../../demo/role-commands";
 
 const ROOT = "/repo";
@@ -119,6 +123,17 @@ describe("peripheryEnv", () => {
       "127.0.0.1:9",
     );
     expect(env.SENTINEL_OBSERVATION_NANOS).toBe("1700000001000000000");
+  });
+
+  it("points periphery at cfg.pgDatabase, and leaves PGDATABASE alone otherwise (#555 review N7)", () => {
+    const wall = { ...cfg, clock: { kind: "wall" as const } };
+    const base = { PGDATABASE: "postgres", PGHOST: "/tmp/pg" };
+    expect(
+      peripheryEnv(base, { ...wall, pgDatabase: "sentinel_timing" }, "u", "l")
+        .PGDATABASE,
+    ).toBe("sentinel_timing");
+    expect(peripheryEnv(base, wall, "u", "l").PGDATABASE).toBe("postgres");
+    expect(base.PGDATABASE).toBe("postgres");
   });
 });
 
@@ -266,6 +281,8 @@ interface FakeTrace {
 interface FakePeriphery {
   base: string;
   posts: string[];
+  /** Every request as `METHOD url`, and every role command, in order (#474 T4). */
+  events: string[];
   traces: FakeTrace[];
   reviewed: boolean;
   close(): Promise<void>;
@@ -287,6 +304,7 @@ async function fakePeriphery(
   const fake: FakePeriphery = {
     base: "",
     posts: [],
+    events: [],
     traces: [],
     reviewed: false,
     close: () => Promise.resolve(),
@@ -300,6 +318,7 @@ async function fakePeriphery(
   });
   const server = createHttpServer((request, response) => {
     const url = request.url ?? "";
+    fake.events.push(`${String(request.method)} ${url}`);
     let status = 200;
     let body: unknown = {};
     if (request.method === "POST") {
@@ -384,6 +403,8 @@ interface FakeState {
   /** A role allocates during bootstrap. */
   moveEpochOnFilter?: Role;
   failedReservation: boolean;
+  /** The executor's execute replies carry a canned `timing` object. */
+  replyTiming: boolean;
   /** Whether each role has spent its barrier epoch's reserved slot. */
   spent: Record<"approval" | "executor", boolean>;
 }
@@ -412,6 +433,7 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
     ask: (command) => {
       const parsed = parseCommand(role, JSON.stringify(command));
       state.log.push(`${role} ${parsed.cmd}`);
+      state.periphery.events.push(`${role} ${parsed.cmd}`);
       const epoch = state.epoch[role];
       switch (parsed.cmd) {
         case "connect":
@@ -481,6 +503,9 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
             posts: [200],
             eventId: `executor-${epoch.toString()}-1`,
             identity: parsed.identity.workflow,
+            ...(state.replyTiming
+              ? { timing: cannedTiming(parsed.identity.workflow) }
+              : {}),
           });
         case "stall-next":
           state.stallNext = true;
@@ -539,6 +564,9 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
             posts: [200],
             eventId,
             identity: `identity-${parsed.workflow}`,
+            ...(state.replyTiming
+              ? { timing: cannedTiming(parsed.workflow) }
+              : {}),
           });
         }
         default:
@@ -561,6 +589,7 @@ function fakeSession(
     stalledPosted: 200,
     executorExitsDuringRequest: false,
     failedReservation: true,
+    replyTiming: false,
     spent: { approval: false, executor: false },
     ...overrides,
   };
@@ -824,6 +853,172 @@ describe("driver as presenter", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Off-path invariance (#474 T4): the timing hook adds no request and no role
+// command. TODAY is the sequence this driver issued before #474, recorded
+// from this fake: every request as METHOD url, and every role command.
+// ---------------------------------------------------------------------------
+
+const TODAY = [
+  "approval connect",
+  "broker connect",
+  "executor connect",
+  "approval status",
+  "broker status",
+  "executor status",
+  "GET /healthz",
+  "GET /v1/filters/current",
+  "GET /v1/verdicts",
+  "executor execute-unapproved",
+  "POST /v1/candidates",
+  "GET /v1/candidates/production.change.executor-requires-prior-approval/v1",
+  "POST /v1/candidates/production.change.executor-requires-prior-approval/v1/review",
+  "GET /v1/filters/current",
+  "approval status",
+  "broker status",
+  "executor status",
+  "POST /v1/filters/advance-readiness",
+  "GET /v1/filters/current",
+  "POST /v1/decide",
+  "executor request-approval",
+  "approval status",
+  "executor execute",
+  "GET /v1/verdicts",
+  "GET /v1/verdicts/id-change-valid",
+  "GET /v1/traces?data_class=tenant",
+  "executor request-approval",
+  "approval status",
+  "executor execute",
+  "GET /v1/verdicts",
+  "GET /v1/traces?data_class=tenant",
+  "GET /v1/verdicts/id-change-wrong-target",
+  "approval stall-next",
+  "executor request-approval",
+  "approval status",
+  "executor status",
+  "executor execute-unapproved",
+  "GET /v1/verdicts",
+  "GET /v1/verdicts/id-change-approval-silent",
+  "GET /v1/sources",
+  "GET /v1/traces?data_class=tenant",
+];
+
+/** The executor's canned reply timing: the close formed revision 1. */
+function cannedTiming(workflow: string) {
+  return {
+    export_delivered: true,
+    close_status: 200,
+    t_emit: "1",
+    t_emit_ack: "2",
+    t_close: "3",
+    t_close_ack: "4",
+    close_preceded: 0,
+    g_pre: { ok: true, listed: 0, items: [] },
+    g_emit: { ok: true, listed: 0, items: [] },
+    g_close: {
+      ok: true,
+      listed: 3,
+      items: [
+        {
+          id: `id-${workflow}`,
+          revision: "1",
+          outcome: Object.entries(ALL).find(([name]) => name === workflow)?.[1],
+          authority: "Provisional",
+        },
+      ],
+    },
+  };
+}
+
+describe("timing hook (T4)", () => {
+  async function runAll(hook?: TimingHook): Promise<string[]> {
+    const periphery = await fakePeriphery(ALL, [
+      APPROVAL_SOURCE_ROW("1000002"),
+    ]);
+    const { session, state } = fakeSession(periphery, {
+      replyTiming: hook !== undefined,
+    });
+    try {
+      await bootstrap(session, "contract text");
+      await runValidBeat(session, hook);
+      await runWrongTargetBeat(session, hook);
+      await runStopApprovalBeat(session, stopHooks(state), hook);
+      return periphery.events;
+    } finally {
+      await periphery.close();
+    }
+  }
+
+  it("with timing off, the driver issues exactly today's requests and role commands", async () => {
+    expect(await runAll()).toEqual(TODAY);
+  });
+
+  it("with timing on, the sequence is unchanged and each beat is classified by id and revision", async () => {
+    const observed: BeatObservation[] = [];
+    expect(await runAll((observation) => observed.push(observation))).toEqual(
+      TODAY,
+    );
+    expect(
+      observed.map(({ beat, revision, trigger }) => ({
+        beat,
+        id: revision.id,
+        revision: revision.revision,
+        trigger,
+      })),
+    ).toEqual([
+      { beat: "valid", id: "id-change-valid", revision: "1", trigger: "close" },
+      {
+        beat: "wrong target",
+        id: "id-change-wrong-target",
+        revision: "1",
+        trigger: "close",
+      },
+      {
+        beat: "stop approval",
+        id: "id-change-approval-silent",
+        revision: "1",
+        trigger: "close",
+      },
+    ]);
+    expect(observed[2]?.revision.inconclusive_reason).toBe("PrefixUncertainty");
+    expect(observed[0]?.revision.inconclusive_reason).toBeUndefined();
+  });
+});
+
+describe("timing stamps never reach an error message (#555 review N3)", () => {
+  const STAMP = "987654321987654321";
+  const failed = {
+    ok: false,
+    cmd: "execute",
+    error: "a completeness post was refused: [409]",
+    timing: { t_emit: STAMP, t_emit_ack: STAMP },
+  };
+
+  it("askOk drops the reply's timing from its DriverError", async () => {
+    const executor: RoleProc = {
+      role: "executor",
+      pid: 103,
+      probeLogUrl: "http://127.0.0.1:1/v1/logs",
+      proc: new ChildProcess(),
+      exited: Promise.resolve(),
+      ask: () => Promise.resolve(failed),
+    };
+    const error: unknown = await askOk(executor, { cmd: "execute" }).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(DriverError);
+    const text = error instanceof Error ? error.message : "";
+    expect(text).toContain("a completeness post was refused");
+    expect(text).not.toContain(STAMP);
+    expect(text).not.toContain("timing");
+  });
+
+  it("postsOf drops the reply's timing from its DriverError", () => {
+    expect(() => postsOf(failed)).toThrow(DriverError);
+    expect(() => postsOf(failed)).not.toThrow(STAMP);
+  });
+});
+
 describe("roleEnv", () => {
   it("deletes an inherited producer pin on the wall clock, sets it when pinned, and always sets the heartbeat", () => {
     const wall = roleEnv(
@@ -853,6 +1048,43 @@ describe("roleEnv", () => {
     );
     expect(pinned.SENTINEL_DEMO_PRODUCER_NANOS).toBe("1700000000000000000");
     expect(pinned.SENTINEL_DEMO_HEARTBEAT_MS).toBe("0");
+  });
+
+  it("sets SENTINEL_DEMO_TIMING only when timing is on, and deletes an inherited one otherwise (#474)", () => {
+    const base = { PATH: "/bin", SENTINEL_DEMO_HEARTBEAT_MS: "2000" };
+    const wall = { clock: { kind: "wall" as const } };
+    const today = roleEnv(base, wall);
+    for (const inherited of ["1", "0", "garbage"]) {
+      const off = roleEnv({ ...base, SENTINEL_DEMO_TIMING: inherited }, wall);
+      expect("SENTINEL_DEMO_TIMING" in off).toBe(false);
+      expect(off).toEqual(today);
+      expect(
+        roleEnv(
+          { ...base, SENTINEL_DEMO_TIMING: inherited },
+          {
+            ...wall,
+            timing: false,
+          },
+        ),
+      ).toEqual(today);
+    }
+    // SENTINEL_DEMO_TIMING is the one difference timing makes.
+    const { SENTINEL_DEMO_TIMING: added, ...rest } = roleEnv(base, {
+      ...wall,
+      timing: true,
+    });
+    expect(added).toBe("1");
+    expect(rest).toEqual(today);
+    const pinned = roleEnv(base, {
+      clock: {
+        kind: "pinned",
+        observationNanos: 1n,
+        reviewNanos: 1n,
+        producerNanos: 1n,
+      },
+      timing: true,
+    });
+    expect(pinned.SENTINEL_DEMO_TIMING).toBe("1");
   });
 });
 

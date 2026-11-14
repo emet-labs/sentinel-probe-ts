@@ -103,6 +103,15 @@ export {
 } from "./otlp/completeness-exporter";
 export { rejectedSpans } from "./otlp/partial-success";
 
+// One Probe per source: tracer, allocator, heartbeat and Filter store wired together
+export {
+  createSentinelProbe,
+  type SentinelEvent,
+  type SentinelProbe,
+  type SentinelProbeOptions,
+  type StartEventOptions,
+} from "./probe";
+
 // Config
 export { loadSourceTierConfig, tierForHandle } from "./config/source-tier";
 export { sourceTierConfigSchema, type SourceTierConfig } from "./config/schema";

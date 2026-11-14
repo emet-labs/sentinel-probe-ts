@@ -3,7 +3,8 @@ import type {
   SpanExporter,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import type { AttributeValue, Tracer } from "@opentelemetry/api";
+import type { Attributes, AttributeValue, Tracer } from "@opentelemetry/api";
+import { resourceFromAttributes } from "@opentelemetry/resources";
 import {
   BasicTracerProvider as Provider,
   SimpleSpanProcessor,
@@ -67,6 +68,12 @@ export interface EmissionOptions {
    * overwritten is never marked, and holds its epoch open.
    */
   sequence?: SequenceAllocator;
+  /**
+   * OTel resource attributes: `service.name` for a company collector, and the
+   * provenance keys the deployment documents (`sentinel.source.id`, tier,
+   * tenant, data class). Provenance belongs here, never on a span.
+   */
+  resourceAttributes?: Attributes;
 }
 
 export interface ProbeOtlpExport {
@@ -107,7 +114,12 @@ export function createProbeTracer(opts: EmissionOptions): ProbeTracer {
       ),
     );
   }
-  const provider = new Provider({ spanProcessors });
+  const provider = new Provider({
+    spanProcessors,
+    ...(opts.resourceAttributes === undefined
+      ? {}
+      : { resource: resourceFromAttributes(opts.resourceAttributes) }),
+  });
   const tracer = provider.getTracer(opts.tracerName);
 
   return {

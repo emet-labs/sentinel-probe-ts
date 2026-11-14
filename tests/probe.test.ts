@@ -1,0 +1,138 @@
+import { createServer, type Server } from "node:http";
+import { afterEach, describe, expect, it } from "vitest";
+import { createSentinelProbe } from "../src/probe";
+import type { CompletenessExporter } from "../src/otlp/completeness-exporter";
+import type { ProducerCompletenessSignal } from "../src/generated";
+
+const servers: Server[] = [];
+afterEach(async () => {
+  await Promise.all(
+    servers
+      .splice(0)
+      .map(
+        (server) =>
+          new Promise<void>((resolve) => server.close(() => resolve())),
+      ),
+  );
+});
+
+async function fakeSentinel(
+  status: number,
+): Promise<{ url: string; hits: () => number }> {
+  let hits = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      hits += 1;
+      response.writeHead(status, { "content-type": "application/x-protobuf" });
+      response.end();
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (address === null || typeof address === "string")
+    throw new Error("no port");
+  return { url: `http://127.0.0.1:${String(address.port)}`, hits: () => hits };
+}
+
+function capture(): {
+  exporter: CompletenessExporter;
+  signals: ProducerCompletenessSignal[];
+} {
+  const signals: ProducerCompletenessSignal[] = [];
+  return {
+    signals,
+    exporter: {
+      export(signal) {
+        signals.push(signal);
+        return Promise.resolve({ accepted: true, status: 200, body: "" });
+      },
+    },
+  };
+}
+
+describe("createSentinelProbe", () => {
+  it("stamps the contract, allocates sequence and closes complete_through", async () => {
+    const sentinel = await fakeSentinel(200);
+    const { exporter, signals } = capture();
+    const probe = await createSentinelProbe({
+      sentinelBaseUrl: sentinel.url,
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      heartbeatIntervalMs: 0,
+      completenessExporter: exporter,
+    });
+    const first = probe.startEvent("thing.requested", { attributes: { a: 1 } });
+    first.span.end();
+    const second = probe.startEvent("thing.completed", {
+      parentEventId: first.eventId,
+    });
+    second.span.end();
+    await probe.flush();
+    expect(sentinel.hits()).toBe(2);
+    const [report] = (await probe.heartbeat?.report()) ?? [];
+    expect(report?.lastEmitted).toBe(2n);
+    expect(report?.completeThrough).toBe(2n);
+    expect(first.eventId).not.toBe(second.eventId);
+    await probe.shutdown();
+    expect(signals.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not advance complete_through past a failed export", async () => {
+    const sentinel = await fakeSentinel(500);
+    const { exporter } = capture();
+    const probe = await createSentinelProbe({
+      sentinelBaseUrl: sentinel.url,
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      heartbeatIntervalMs: 0,
+      completenessExporter: exporter,
+    });
+    probe.startEvent("thing.requested").span.end();
+    await expect(probe.flush()).rejects.toThrow();
+    const [report] = (await probe.heartbeat?.report()) ?? [];
+    expect(report?.lastEmitted).toBe(1n);
+    expect(report?.completeThrough).toBe(0n);
+    await probe.shutdown();
+  });
+
+  it("starts a receiver that owns the Filter store when asked", async () => {
+    const sentinel = await fakeSentinel(200);
+    const probe = await createSentinelProbe({
+      sentinelBaseUrl: sentinel.url,
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      heartbeatIntervalMs: 0,
+      receiver: true,
+      completenessExporter: capture().exporter,
+    });
+    expect(probe.receiver?.filterStore()).toBe(probe.filterStore);
+    await probe.shutdown();
+  });
+});
+
+describe("createSentinelProbe without a Sentinel URL", () => {
+  it("sends nothing and declares nothing, but Events reach the processors", async () => {
+    const seen: string[] = [];
+    const probe = await createSentinelProbe({
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      spanProcessors: [
+        {
+          onStart() {},
+          onEnd(span) {
+            seen.push(span.name);
+          },
+          forceFlush: () => Promise.resolve(),
+          shutdown: () => Promise.resolve(),
+        },
+      ],
+    });
+    probe.startEvent("thing.requested").span.end();
+    await probe.flush();
+    expect(seen).toEqual(["thing.requested"]);
+    expect(probe.heartbeat).toBeUndefined();
+    await probe.shutdown();
+  });
+});

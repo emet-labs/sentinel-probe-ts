@@ -10,6 +10,7 @@
   "types": "dist/sdk/typescript/src/index.d.ts",
   "exports": {
     ".": {
+      "bun": "./src/index.ts",
       "import": "./dist/sdk/typescript/src/index.js",
       "types": "./dist/sdk/typescript/src/index.d.ts"
     }
@@ -32,6 +33,7 @@
     "@opentelemetry/exporter-trace-otlp-proto": "0.221.0",
     "@opentelemetry/otlp-exporter-base": "0.221.0",
     "@opentelemetry/otlp-transformer": "0.221.0",
+    "@opentelemetry/resources": "^2.10.0",
     "@opentelemetry/sdk-trace-base": "^2.10.0",
     "zod": "4.4.3"
   },

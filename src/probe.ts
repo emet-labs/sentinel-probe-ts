@@ -1,0 +1,215 @@
+import { randomUUID } from "node:crypto";
+import type {
+  Attributes,
+  Context,
+  Span,
+  SpanKind,
+  TimeInput,
+} from "@opentelemetry/api";
+import type { SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { createFilterStore, type FilterStore } from "./client/filter-store";
+import { createProbeTracer, type ProbeTracer } from "./emission/otel-bridge";
+import {
+  createSequenceAllocator,
+  type SequenceAllocator,
+  type UnixClock,
+} from "./emission/sequence";
+import { probeSpanAttributes } from "./emission/span-to-event";
+import { Sensitivity } from "./generated";
+import {
+  createCompletenessExporter,
+  type CompletenessExporter,
+} from "./otlp/completeness-exporter";
+import {
+  createCompletenessHeartbeat,
+  type CompletenessHeartbeat,
+  type CompletenessHeartbeatError,
+} from "./otlp/completeness";
+import {
+  startVerdictLogReceiver,
+  type VerdictLogReceiver,
+  type VerdictLogReceiverOptions,
+} from "./otlp/log-receiver";
+
+export interface SentinelProbeOptions {
+  /**
+   * Sentinel base URL, for example `http://sentinel-live:8080`. Omit it to
+   * switch the Sentinel export off (tests, `export.otlp: false`): Events still
+   * reach `spanProcessors`, but nothing is sent, allocated or declared.
+   */
+  sentinelBaseUrl?: string;
+  /** The `x-sentinel-source-handle` of this source: one handle per service. */
+  sourceHandle: string;
+  /** `sentinel.schema.version` stamped on every Event. */
+  schemaVersion: string;
+  /** Defaults to the handle. */
+  tracerName?: string;
+  /** Claimed sensitivity of every Event. Defaults to INTERNAL. */
+  sensitivity?: Sensitivity;
+  /** Heartbeat interval in ms (1 000 - 59 999, 0 for none). Default 15 000. */
+  heartbeatIntervalMs?: number;
+  /** OTel resource attributes (service.name, provenance). */
+  resourceAttributes?: Attributes;
+  /** Extra processors, for example a dual export to a company collector. They run first. */
+  spanProcessors?: SpanProcessor[];
+  /**
+   * Start the Probe log receiver, which replaces the Event Filter this probe
+   * applies. It binds 127.0.0.1 only.
+   */
+  receiver?: boolean | VerdictLogReceiverOptions;
+  /** The last epoch of the previous run, if the host persisted it. */
+  previousEpoch?: bigint;
+  clock?: UnixClock;
+  /** Heartbeat completeness exporter, injected for tests. */
+  completenessExporter?: CompletenessExporter;
+  /** A completeness signal Sentinel refused, or a regressed Filter epoch. */
+  onHeartbeatError?: (error: CompletenessHeartbeatError) => void;
+}
+
+export interface StartEventOptions {
+  attributes?: Attributes;
+  /** The `sentinel.event.id` of the causal parent. */
+  parentEventId?: string;
+  /** Parent OTel context, for trace correlation. */
+  context?: Context;
+  startTime?: TimeInput;
+  /** OTel span kind. Defaults to INTERNAL. */
+  kind?: SpanKind;
+}
+
+export interface SentinelEvent {
+  span: Span;
+  /** The `sentinel.event.id`, to pass as `parentEventId` of a consequence. */
+  eventId: string;
+}
+
+/**
+ * One Probe for one source: the tracer, the sequence allocator, the
+ * completeness heartbeat and the Event Filter store wired together (#461).
+ * `startEvent` stamps every #398 attribute except the sequence pair, which
+ * the allocator stamps and later marks exported, failed or filtered.
+ */
+export interface SentinelProbe {
+  readonly tracer: ProbeTracer;
+  readonly sequence: SequenceAllocator;
+  /** Undefined when `sentinelBaseUrl` is omitted. */
+  readonly heartbeat: CompletenessHeartbeat | undefined;
+  readonly filterStore: FilterStore;
+  /** Present when the receiver option was set. */
+  readonly receiver: VerdictLogReceiver | undefined;
+  /** Open an Event. End the span to export it. */
+  startEvent(kind: string, options?: StartEventOptions): SentinelEvent;
+  flush(): Promise<void>;
+  /** Final heartbeat after in-flight exports settle, then stop everything. */
+  shutdown(): Promise<void>;
+}
+
+export async function createSentinelProbe(
+  options: SentinelProbeOptions,
+): Promise<SentinelProbe> {
+  const sequence = createSequenceAllocator({
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.previousEpoch === undefined
+      ? {}
+      : { previousEpoch: options.previousEpoch }),
+  });
+  const receiver =
+    options.receiver === undefined || options.receiver === false
+      ? undefined
+      : await startVerdictLogReceiver(
+          options.receiver === true ? {} : options.receiver,
+        );
+  const filterStore = receiver?.filterStore() ?? createFilterStore();
+  const baseUrl = options.sentinelBaseUrl;
+  const tracer = createProbeTracer({
+    tracerName: options.tracerName ?? options.sourceHandle,
+    ...(baseUrl === undefined
+      ? {}
+      : {
+          otlp: {
+            sentinelBaseUrl: baseUrl,
+            sourceHandle: options.sourceHandle,
+          },
+        }),
+    filterStore,
+    sequence,
+    ...(options.resourceAttributes === undefined
+      ? {}
+      : { resourceAttributes: options.resourceAttributes }),
+    ...(options.spanProcessors === undefined
+      ? {}
+      : { spanProcessors: options.spanProcessors }),
+  });
+  const heartbeat =
+    baseUrl === undefined
+      ? undefined
+      : createCompletenessHeartbeat({
+          source: sequence,
+          exporter:
+            options.completenessExporter ??
+            createCompletenessExporter({
+              sentinelBaseUrl: baseUrl,
+              sourceHandle: options.sourceHandle,
+            }),
+          filterStore,
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
+          ...(options.heartbeatIntervalMs === undefined
+            ? {}
+            : { intervalMs: options.heartbeatIntervalMs }),
+          ...(options.onHeartbeatError === undefined
+            ? {}
+            : { onError: options.onHeartbeatError }),
+        });
+  heartbeat?.start();
+  const sensitivity = options.sensitivity ?? Sensitivity.INTERNAL;
+
+  let closing: Promise<void> | undefined;
+  return {
+    tracer,
+    sequence,
+    heartbeat,
+    filterStore,
+    receiver,
+    startEvent(kind, startOptions = {}): SentinelEvent {
+      const eventId = randomUUID();
+      const stamped = probeSpanAttributes({
+        eventId,
+        sequenceEpoch: 0n,
+        sequenceNumber: 0n,
+        schemaVersion: options.schemaVersion,
+        acknowledgedFilterEpoch: filterStore.getEpoch() ?? 0n,
+        claimedSensitivity: sensitivity,
+        ...(startOptions.parentEventId === undefined
+          ? {}
+          : { parentEventId: startOptions.parentEventId }),
+      });
+      // The allocator owns the sequence pair; stamping it here would bypass it.
+      delete stamped["sentinel.sequence.epoch"];
+      delete stamped["sentinel.sequence.number"];
+      const span = tracer.tracer.startSpan(
+        kind,
+        {
+          attributes: { ...startOptions.attributes, ...stamped },
+          ...(startOptions.kind === undefined
+            ? {}
+            : { kind: startOptions.kind }),
+          ...(startOptions.startTime === undefined
+            ? {}
+            : { startTime: startOptions.startTime }),
+        },
+        startOptions.context,
+      );
+      return { span, eventId };
+    },
+    flush: () => tracer.flush(),
+    shutdown(): Promise<void> {
+      closing ??= (async () => {
+        await tracer.flush().catch(() => undefined);
+        await heartbeat?.shutdown().catch(() => undefined);
+        await tracer.shutdown().catch(() => undefined);
+        await receiver?.close().catch(() => undefined);
+      })();
+      return closing;
+    },
+  };
+}

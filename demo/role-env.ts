@@ -58,7 +58,7 @@ export function heartbeatInterval(env: NodeJS.ProcessEnv): number {
 
 /**
  * `SENTINEL_DEMO_TIMING` (#474): unset or `0` is off, `1` turns on the
- * executor's latency stamps and its three `GET /v1/verdicts` reads. Anything
+ * executor's latency stamps and its three settled `GET /v1/verdicts` reads. Anything
  * else throws. It is allowed on the pinned clock: the stamps are differences
  * of one process's monotonic clock, never Observation Time or producer time.
  * The presenter's own refusals live in `verdict-timing.ts`.

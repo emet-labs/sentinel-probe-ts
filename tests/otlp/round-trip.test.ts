@@ -11,6 +11,7 @@ import {
   SourceActivityState,
   VerdictOutcome,
 } from "../../src/generated";
+import { evaluationSettled } from "../../demo/evaluation-queue";
 import { createProbeTracer } from "../../src/emission/otel-bridge";
 import { createSequenceAllocator } from "../../src/emission/sequence";
 import {
@@ -185,6 +186,10 @@ async function runPair(
       },
       filterStore: receiver.filterStore(),
     });
+    // An OTLP ack means stored; periphery evaluates and pushes after it (#454).
+    // A failed pass still completes its requests, so check none failed.
+    const afterCharge = await evaluationSettled(periphery.base);
+    expect(afterCharge.failed_passes, logs.join("")).toBe(0);
     expect(receiver.verdicts().length, logs.join("")).toBe(before);
     await exportSpan({
       base: periphery.base,
@@ -194,6 +199,8 @@ async function runPair(
       domain: { "sagashop.order.id": pair.orderId },
       filterStore: receiver.filterStore(),
     });
+    const afterShip = await evaluationSettled(periphery.base);
+    expect(afterShip.failed_passes, logs.join("")).toBe(0);
     return {
       verdicts: receiver.verdicts().slice(before),
       logs: logs.join(""),

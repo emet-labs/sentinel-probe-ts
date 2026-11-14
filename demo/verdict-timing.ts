@@ -5,7 +5,9 @@
  * The executor role stamps its own monotonic clock around the beat's effect
  * export and its closing completeness signal, and reads `GET /v1/verdicts`
  * before the export, after the export's ack and after the close's ack
- * (`production-change-app.ts`). This module classifies which of those two
+ * (`production-change-app.ts`). Each read first settles on
+ * `GET /v1/evaluations/queue`, because periphery evaluates after it
+ * acknowledges (#454). This module classifies which of those two
  * exports formed the beat revision, does the arithmetic, decides the
  * discards, and summarises `verdict-timing-v1` lines. Every interval is a
  * difference of two stamps from that one process; nothing here reads a

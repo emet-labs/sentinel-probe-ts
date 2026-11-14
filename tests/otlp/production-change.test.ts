@@ -475,8 +475,9 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
           ["event-export", "close"],
           `${beat}: ${String(trigger)}`,
         ).toContain(trigger);
-        // Section 0: the export that formed it was evaluated synchronously,
-        // so the read after the close's ack lists the beat revision.
+        // Section 0: each g_* read settles on GET /v1/evaluations/queue
+        // first (#454), so the read after the close's ack lists the beat
+        // revision whichever export formed it.
         const closeRead = timing?.g_close;
         expect(closeRead?.ok, `${beat} g_close`).toBe(true);
         expect(

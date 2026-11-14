@@ -18,7 +18,10 @@
  * With `SENTINEL_DEMO_TIMING=1` (#474) the executor also stamps its own
  * monotonic clock around each `execute` and `execute-unapproved` export and
  * its closing completeness signal, and reads `GET /v1/verdicts` before the
- * export, after its ack and after the close's ack. The reply then carries a
+ * export, after its ack and after the close's ack. Each read first settles
+ * on `GET /v1/evaluations/queue` (#454): an ack means the evidence is
+ * stored, and periphery evaluates after it responds, so the read waits until
+ * every evaluation requested before it has finished. The reply then carries a
  * `timing` object (`verdict-timing.ts`). Off, there is no stamp, no read
  * and no `timing` key.
  *
@@ -68,6 +71,7 @@ import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
 } from "../src/otlp/log-receiver";
+import { evaluationSettled } from "./evaluation-queue";
 import {
   parseApprovalBody,
   parseCommand,
@@ -415,10 +419,13 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
 
   /**
    * One timing-mode `GET /v1/verdicts`: every listed Verdict whose Binding
-   * names `workflow`, and how many were listed. Never throws.
+   * names `workflow`, and how many were listed. It first settles on
+   * `GET /v1/evaluations/queue`, so every evaluation this role's earlier
+   * posts requested has finished (#454). Never throws.
    */
   async function verdictSnapshot(workflow: string): Promise<Snapshot> {
     try {
+      await evaluationSettled(String(base), { signal: shutdown.signal });
       const response = await fetch(`${String(base)}/v1/verdicts`, {
         signal: shutdown.signal,
       });

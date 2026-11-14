@@ -374,6 +374,16 @@ async function fakePeriphery(
         : { filter: null };
     } else if (url.startsWith("/v1/candidates/")) {
       body = { promotion_blockers: [] };
+    } else if (url === "/v1/evaluations/queue") {
+      body = {
+        requested: 0,
+        completed: 0,
+        idle: true,
+        passes: 0,
+        coalesced: 0,
+        failed_passes: 0,
+        pushes: { sent: 0, failed: 0, unchanged: 0, owed: 0 },
+      };
     } else if (url === "/v1/verdicts") {
       body = { items: fake.reviewed ? rows : [] };
     } else if (url.startsWith("/v1/verdicts/")) {
@@ -901,7 +911,8 @@ describe("driver as presenter", () => {
 // ---------------------------------------------------------------------------
 // Off-path invariance (#474 T4): the timing hook adds no request and no role
 // command. TODAY is the sequence this driver issued before #474, recorded
-// from this fake: every request as METHOD url, and every role command.
+// from this fake: every request as METHOD url, and every role command. Since
+// #454 each Verdict wait settles on GET /v1/evaluations/queue first.
 // ---------------------------------------------------------------------------
 
 const TODAY = [
@@ -928,12 +939,14 @@ const TODAY = [
   "executor request-approval",
   "approval status",
   "executor execute",
+  "GET /v1/evaluations/queue",
   "GET /v1/verdicts",
   "GET /v1/verdicts/id-change-valid",
   "GET /v1/traces?data_class=tenant",
   "executor request-approval",
   "approval status",
   "executor execute",
+  "GET /v1/evaluations/queue",
   "GET /v1/verdicts",
   "GET /v1/traces?data_class=tenant",
   "GET /v1/verdicts/id-change-wrong-target",
@@ -942,6 +955,7 @@ const TODAY = [
   "approval status",
   "executor status",
   "executor execute-unapproved",
+  "GET /v1/evaluations/queue",
   "GET /v1/verdicts",
   "GET /v1/verdicts/id-change-approval-silent",
   "GET /v1/sources",

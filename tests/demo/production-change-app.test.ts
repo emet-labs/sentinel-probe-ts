@@ -66,6 +66,8 @@ interface FakePeriphery {
   verdicts: unknown;
   /** Runs inside each `GET /v1/verdicts`, before it answers. */
   onVerdicts: () => Promise<void> | void;
+  /** `requested` and `completed` for each `GET /v1/evaluations/queue` (#454). */
+  onQueue: () => { requested: number; completed: number };
   close(): Promise<void>;
 }
 
@@ -113,10 +115,28 @@ async function fakePeriphery(): Promise<FakePeriphery> {
     onTrace: () => Buffer.alloc(0),
     verdicts: { items: [] },
     onVerdicts: () => undefined,
+    onQueue: () => ({ requested: 0, completed: 0 }),
     close: () => Promise.resolve(),
   };
   const server = createServer((request, response) => {
     void readAll(request).then(async (body) => {
+      if (request.url === "/v1/evaluations/queue" && request.method === "GET") {
+        fake.timeline.push("settle");
+        const { requested, completed } = fake.onQueue();
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            requested,
+            completed,
+            idle: completed >= requested,
+            passes: completed,
+            coalesced: 0,
+            failed_passes: 0,
+            pushes: { sent: 0, failed: 0, unchanged: 0, owed: 0 },
+          }),
+        );
+        return;
+      }
       if (request.url === "/v1/verdicts" && request.method === "GET") {
         fake.timeline.push("verdicts");
         await fake.onVerdicts();
@@ -974,6 +994,7 @@ describe("production-change role (in process, against a fake periphery)", () => 
       expect(unapproved).toMatchObject({ ok: true });
       expect("timing" in unapproved).toBe(false);
       expect(periphery.timeline).not.toContain("verdicts");
+      expect(periphery.timeline).not.toContain("settle");
       expect(clock.reads()).toBe(0);
     });
 
@@ -990,15 +1011,19 @@ describe("production-change role (in process, against a fake periphery)", () => 
       expect(executed).toMatchObject({ ok: true, posts: [200] });
       // Every GET sits outside both timed intervals: t_emit after g_pre,
       // t_emit_ack before g_emit, and the close's stamps around its post.
+      // Each Verdict read settles on the evaluation queue first (#454).
       expect(periphery.timeline).toEqual([
+        "settle",
         "verdicts",
         "stamp",
         "traces",
         "stamp",
+        "settle",
         "verdicts",
         "stamp",
         VALID_CLOSE,
         "stamp",
+        "settle",
         "verdicts",
       ]);
       const snapshot = {
@@ -1115,6 +1140,34 @@ describe("production-change role (in process, against a fake periphery)", () => 
         close_status: 200,
         close_preceded: 1,
       });
+    });
+
+    it("on: each Verdict read waits until the evaluations requested before it have completed (#454)", async () => {
+      const executor = await approvedExecutor({
+        timing: true,
+        monotonic: counter().read,
+      });
+      // The second queue read of each settle still shows the earlier
+      // request outstanding; the third shows it completed.
+      let reads = 0;
+      periphery.onQueue = () => {
+        reads += 1;
+        const round = reads % 3;
+        return { requested: 4, completed: round === 0 ? 4 : 3 };
+      };
+      const executed = await ask(executor, {
+        cmd: "execute",
+        workflow: "change-valid",
+      });
+      expect(executed).toMatchObject({ ok: true, posts: [200] });
+      const readOrder = periphery.timeline
+        .filter((entry) => entry === "settle" || entry === "verdicts")
+        .join(" ");
+      expect(readOrder).toBe(
+        Array.from({ length: 3 }, () => "settle settle settle verdicts").join(
+          " ",
+        ),
+      );
     });
 
     it("a Filter acknowledgement sent during g_emit does not count as preceding the close", async () => {

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildCompletenessSignal } from "../../src/otlp/completeness";
 import { createCompletenessExporter } from "../../src/otlp/completeness-exporter";
+import { evaluationSettled } from "../../demo/evaluation-queue";
 
 const enabled = process.env.SENTINEL_CAT1_LIVE === "1";
 const peripheryBin = fileURLToPath(
@@ -99,6 +100,8 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
         app,
         emit("ship", epoch, undefined, "order-live-1", "success", true),
       );
+      // An OTLP ack means stored; periphery evaluates after it (#454).
+      await evaluationSettled(periphery.base);
       const early = await getJson(`${periphery.base}/v1/verdicts`);
       expect(
         items(early.body).some((item) => item.outcome === "Satisfy"),
@@ -148,6 +151,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
         emit("charge", epoch, firstEpoch, "order-live-1", "success", true),
       );
       await waitForLog(logs, "duplicate_dropped");
+      await evaluationSettled(periphery.base);
       const afterDuplicate = await verdictById(periphery.base, settled.id);
       expect(afterDuplicate.revision).toBe(revision);
       expect(afterDuplicate.outcome).toBe("Satisfy");
@@ -157,6 +161,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
         emit("charge", epoch, firstEpoch, "order-live-1", "declined", true),
       );
       await waitForLog(logs, "delivery_conflict_refused");
+      await evaluationSettled(periphery.base);
       expect((await verdictById(periphery.base, settled.id)).outcome).toBe(
         "Satisfy",
       );
@@ -218,6 +223,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
           item.outcome !== "Satisfy",
       );
       expect(invalid.outcome).not.toBe("Satisfy");
+      await evaluationSettled(periphery.base);
       expect((await verdictById(periphery.base, settled.id)).outcome).toBe(
         "Satisfy",
       );

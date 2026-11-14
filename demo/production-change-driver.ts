@@ -20,6 +20,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluationSettled } from "./evaluation-queue";
 import { heartbeatInterval } from "./role-env";
 import {
   classify,
@@ -1755,7 +1756,17 @@ export function action(
 /**
  * Waits for a Verdict matching `match`, then for `settle`. On timeout it
  * returns the last matching revision; it throws only if nothing matched.
+ *
+ * Each read first settles on `GET /v1/evaluations/queue` (#454). An OTLP ack
+ * means stored, and periphery evaluates after it, so without the settle a
+ * read could return a revision an evaluation the beat already requested is
+ * about to replace, and the end-of-run "keeps its revision" check would
+ * fail on a correct run. Each settle is bounded by {@link SETTLE_LIMIT_MS};
+ * a settle that fails or passes its bound throws a {@link DriverError}.
  */
+/** The longest one settle in {@link waitForVerdict} may take. */
+export const SETTLE_LIMIT_MS = 10_000;
+
 export async function waitForVerdict(
   base: string,
   match: (item: VerdictItem) => boolean,
@@ -1768,6 +1779,15 @@ export async function waitForVerdict(
   let last = "";
   let matched: VerdictItem | undefined;
   for (let attempt = 0; attempt < wait.attempts; attempt += 1) {
+    try {
+      await evaluationSettled(base, { deadlineMs: SETTLE_LIMIT_MS });
+    } catch (error) {
+      throw new DriverError(
+        `periphery's evaluations did not settle: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
     const listed = await getJson(`${base}/v1/verdicts`);
     last = listed.text;
     const found = items(listed.body).find(match);

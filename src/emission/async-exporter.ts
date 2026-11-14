@@ -9,6 +9,7 @@ export type ProbeDeliveryErrorKind =
   | "transport"
   | "http"
   | "rejected"
+  | "duplicate-event-id"
   | "undecodable"
   | "encode"
   | "queue-overflow"
@@ -78,6 +79,13 @@ const MAX_BODY_CHARS = 512;
  * and never throws; every outcome ends in `markExported` or `markFailed` on
  * the span's slot. Retries cover transport errors only: an HTTP response,
  * even a 5xx, is final, because Sentinel answered.
+ *
+ * Duplicate Event id policy: when Sentinel refuses a second delivery of an
+ * Event id it holds (`evidence_conflict` / `identity_conflict`), the error
+ * kind is `duplicate-event-id`, the slot stays FAILED, `complete_through`
+ * never passes it, and nothing is retried. Missing evidence never looks
+ * complete. Any other rejection (`slot_conflict`, a closed boundary) also
+ * stays FAILED.
  */
 export class SpanExportQueue {
   private readonly queue: Item[] = [];
@@ -267,13 +275,19 @@ export class SpanExportQueue {
           );
         }
         const rejected = rejectedSpans(bytes);
-        return rejected === 0n
-          ? undefined
-          : new ProbeDeliveryError(
-              "rejected",
-              `Sentinel rejected ${String(rejected)} span(s) in an HTTP ${String(status)} response`,
-              { status, attempts: attempt },
-            );
+        if (rejected === 0n) return undefined;
+        // A second delivery of an Event id Sentinel already holds is refused
+        // deterministically (never retried), and the slot stays FAILED: that
+        // slot number never reached Sentinel as an Event, so completeness
+        // through it would be overstated.
+        const duplicate = isDuplicateEventIdRefusal(partial?.errorMessage);
+        return new ProbeDeliveryError(
+          duplicate ? "duplicate-event-id" : "rejected",
+          duplicate
+            ? `Sentinel already holds an Event under this id and refused the redelivery (${partial?.errorMessage ?? ""}); the slot stays FAILED`
+            : `Sentinel rejected ${String(rejected)} span(s) in an HTTP ${String(status)} response`,
+          { status, attempts: attempt },
+        );
       } catch (error) {
         return new ProbeDeliveryError(
           "undecodable",
@@ -309,6 +323,15 @@ export class SpanExportQueue {
       // A throwing callback must not break the sender.
     }
   }
+}
+
+/** `evidence_conflict` / `identity_conflict`: Sentinel holds this Event id already. */
+function isDuplicateEventIdRefusal(message: string | undefined): boolean {
+  return (
+    message !== undefined &&
+    (message.includes("evidence_conflict") ||
+      message.includes("identity_conflict"))
+  );
 }
 
 function positive(value: number | undefined, fallback: number): number {

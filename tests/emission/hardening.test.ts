@@ -45,6 +45,19 @@ function scriptedFetch(
   return { fn, calls };
 }
 
+/** `ExportTraceServiceResponse { partial_success { rejected_spans, error_message } }`. */
+function partialSuccessBody(rejected: number, text: string): Uint8Array {
+  const encoded = new TextEncoder().encode(text);
+  const inner = Uint8Array.from([
+    0x08,
+    rejected,
+    0x12,
+    encoded.length,
+    ...encoded,
+  ]);
+  return Uint8Array.from([0x0a, inner.length, ...inner]);
+}
+
 const ok = () => new Response(null, { status: 200 });
 const noSleep = () => Promise.resolve();
 
@@ -305,6 +318,53 @@ describe("bounded async exporter", () => {
     expect(error.kind).toBe("http");
     expect(error.details.status).toBe(400);
     expect(error.message).toContain("parent span id without parent event id");
+    expect(allocator.declaration().completeThrough).toBe(0n);
+  });
+
+  it.each(["evidence_conflict", "identity_conflict"])(
+    "a refused duplicate Event id (%s) keeps the slot FAILED and is not retried",
+    async (kind) => {
+      const f = scriptedFetch((n) =>
+        n === 2
+          ? new Response(
+              partialSuccessBody(1, `append_events conflicted: ${kind}`),
+            )
+          : ok(),
+      );
+      const { allocator, errors, probe } = setup({
+        fetch: f.fn,
+        maxBatchSize: 1,
+      });
+      probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+      await probe.flush();
+      probe.tracer.startSpan("k", { attributes: attrs("e1") }).end(); // slot 2
+      probe.tracer.startSpan("k", { attributes: attrs("e2") }).end(); // slot 3
+      await probe.flush();
+      expect(f.calls).toHaveLength(3); // no retry for the refusal
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ kind: "duplicate-event-id" });
+      // Slots 1 and 3 exported, slot 2 FAILED: complete_through stops at 1.
+      expect(allocator.declaration()).toMatchObject({
+        lastEmitted: 3n,
+        completeThrough: 1n,
+      });
+      await probe.flush();
+      expect(f.calls).toHaveLength(3);
+    },
+  );
+
+  it("slot_conflict also stays FAILED, as a plain rejection", async () => {
+    const f = scriptedFetch(
+      () =>
+        new Response(
+          partialSuccessBody(1, "append_events conflicted: slot_conflict"),
+        ),
+    );
+    const { allocator, errors, probe } = setup({ fetch: f.fn });
+    probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+    await probe.flush();
+    expect(f.calls).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ kind: "rejected" });
     expect(allocator.declaration().completeThrough).toBe(0n);
   });
 

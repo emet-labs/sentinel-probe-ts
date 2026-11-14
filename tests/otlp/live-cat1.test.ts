@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { buildCompletenessSignal } from "../../src/otlp/completeness";
+import { createCompletenessExporter } from "../../src/otlp/completeness-exporter";
 
 const enabled = process.env.SENTINEL_CAT1_LIVE === "1";
 const peripheryBin = fileURLToPath(
@@ -46,14 +48,16 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
       const empty = await getJson(`${periphery.base}/v1/verdicts`);
       expect(items(empty.body)).toEqual([]);
 
-      const baseline = await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "7",
-        last: "1",
-        complete: "0",
-        filterEpoch: "0",
-      });
+      // Each source holds a slot open across the publication, so the epoch
+      // pinned at publication is the one its first Verdict settles in.
+      await ask(app, { cmd: "reserve" });
+      const baseline = await ask(app, { cmd: "report" });
       expect(statuses(baseline)).toEqual([200, 200]);
+      const firstEpoch = reportedEpoch(baseline);
+      expect(declared(baseline)).toEqual([
+        [firstEpoch, "1", "0"],
+        [firstEpoch, "1", "0"],
+      ]);
       const stillEmpty = await getJson(`${periphery.base}/v1/verdicts`);
       expect(items(stillEmpty.body)).toEqual([]);
 
@@ -75,13 +79,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
       const epoch = String(record(record(warming.body).filter).epoch);
       await waitForFilter(app, epoch);
 
-      const acked = await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "7",
-        last: "1",
-        complete: "0",
-        filterEpoch: epoch,
-      });
+      const acked = await ask(app, { cmd: "report" });
       expect(statuses(acked)).toEqual([200, 200]);
       const advanced = await postRaw(
         `${periphery.base}/v1/filters/advance-readiness`,
@@ -97,7 +95,10 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
       const decide = await postRaw(`${periphery.base}/v1/decide`, "{}");
       expect(decide.status).toBe(404);
 
-      await ask(app, emit("ship", epoch, "7", "order-live-1", "success", true));
+      await ask(
+        app,
+        emit("ship", epoch, undefined, "order-live-1", "success", true),
+      );
       const early = await getJson(`${periphery.base}/v1/verdicts`);
       expect(
         items(early.body).some((item) => item.outcome === "Satisfy"),
@@ -106,15 +107,14 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
 
       await ask(
         app,
-        emit("charge", epoch, "7", "order-live-1", "success", true),
+        emit("charge", epoch, undefined, "order-live-1", "success", true),
       );
-      await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "7",
-        last: "1",
-        complete: "1",
-        filterEpoch: epoch,
-      });
+      const closed = await ask(app, { cmd: "report" });
+      expect(statuses(closed)).toEqual([200, 200]);
+      expect(declared(closed)).toEqual([
+        [firstEpoch, "1", "1"],
+        [firstEpoch, "1", "1"],
+      ]);
       const settled = await waitForVerdict(
         periphery.base,
         (item) =>
@@ -140,10 +140,12 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
         listed.text,
       ).toBe(true);
 
+      // A misbehaving producer: the same, a conflicting and an above-boundary
+      // Event in the closed epoch, with the slot overridden explicitly.
       const revision = settled.revision;
       await ask(
         app,
-        emit("charge", epoch, "7", "order-live-1", "success", true),
+        emit("charge", epoch, firstEpoch, "order-live-1", "success", true),
       );
       await waitForLog(logs, "duplicate_dropped");
       const afterDuplicate = await verdictById(periphery.base, settled.id);
@@ -152,7 +154,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
 
       await ask(
         app,
-        emit("charge", epoch, "7", "order-live-1", "declined", true),
+        emit("charge", epoch, firstEpoch, "order-live-1", "declined", true),
       );
       await waitForLog(logs, "delivery_conflict_refused");
       expect((await verdictById(periphery.base, settled.id)).outcome).toBe(
@@ -160,7 +162,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
       );
 
       await ask(app, {
-        ...emit("ship", epoch, "7", "order-live-1", "success", true),
+        ...emit("ship", epoch, firstEpoch, "order-live-1", "success", true),
         sequence: "2",
         shipId: "01f0live01-above",
       });
@@ -169,39 +171,45 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
         "Satisfy",
       );
 
-      const corrected = await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "7",
-        last: "2",
-        complete: "2",
-        filterEpoch: epoch,
-        sources: "sagashop-order",
-      });
-      expect(statuses(corrected)).toEqual([409]);
-      expect(JSON.stringify(corrected)).toContain("non_monotonic_refused");
-      expect(JSON.stringify(corrected)).toContain("ReopenedClosedEpoch");
+      // The SDK heartbeat cannot advance a closed epoch, so this producer is
+      // hand-built here: it must be refused.
+      const corrected = await createCompletenessExporter({
+        sentinelBaseUrl: periphery.base,
+        sourceHandle: "sagashop-order",
+      }).export(
+        buildCompletenessSignal({
+          sequenceEpoch: BigInt(firstEpoch),
+          lastEmitted: 2n,
+          completeThrough: 2n,
+          acknowledgedFilterEpoch: BigInt(epoch),
+          activity: "active",
+          reportedAtNanos: 1_700_000_000_000_000_000n,
+          activitySinceNanos: 1_700_000_000_000_000_000n,
+        }),
+      );
+      expect(corrected.status).toBe(409);
+      expect(corrected.body).toContain("non_monotonic_refused");
+      expect(corrected.body).toContain("ReopenedClosedEpoch");
       expect((await verdictById(periphery.base, settled.id)).outcome).toBe(
         "Satisfy",
       );
 
-      await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "8",
-        last: "1",
-        complete: "0",
-        filterEpoch: epoch,
-      });
+      // A second run: the closed epoch is sealed, so the next allocation
+      // opens a new Sequence Epoch.
+      await ask(app, { cmd: "reserve" });
+      const reopened = await ask(app, { cmd: "report" });
+      expect(statuses(reopened)).toEqual([200, 200]);
+      const secondEpoch = reportedEpoch(reopened);
+      expect(BigInt(secondEpoch)).toBe(BigInt(firstEpoch) + 1n);
       await ask(
         app,
-        emit("pair", epoch, "8", "order-live-2", "declined", false),
+        emit("pair", epoch, undefined, "order-live-2", "declined", false),
       );
-      await ask(app, {
-        cmd: "completeness",
-        sequenceEpoch: "8",
-        last: "1",
-        complete: "1",
-        filterEpoch: epoch,
-      });
+      const secondClose = await ask(app, { cmd: "report" });
+      expect(declared(secondClose)).toEqual([
+        [secondEpoch, "1", "1"],
+        [secondEpoch, "1", "1"],
+      ]);
       const invalid = await waitForVerdict(
         periphery.base,
         (item) =>
@@ -316,7 +324,7 @@ async function askOn(
 function emit(
   mode: string,
   filterEpoch: string,
-  sequenceEpoch: string,
+  sequenceEpoch: string | undefined,
   orderId: string,
   chargeStatus: string,
   withParent: boolean,
@@ -553,17 +561,32 @@ function items(body: Record<string, unknown>): VerdictItem[] {
   });
 }
 
-function statuses(body: Record<string, unknown>): number[] {
-  const results = body.results;
-  if (!Array.isArray(results)) {
-    throw new Error(
-      `completeness did not return results: ${JSON.stringify(body)}`,
-    );
+function results(body: Record<string, unknown>): Record<string, unknown>[] {
+  const rows = body.results;
+  if (!Array.isArray(rows)) {
+    throw new Error(`report did not return results: ${JSON.stringify(body)}`);
   }
-  return results.map((result) => {
-    const row = record(result);
-    return Number(row.status);
-  });
+  return rows.map((row) => record(row));
+}
+
+function statuses(body: Record<string, unknown>): number[] {
+  return results(body).map((row) => Number(row.status));
+}
+
+/** Each reported signal's (epoch, last_emitted, complete_through). */
+function declared(body: Record<string, unknown>): string[][] {
+  return results(body).map((row) => [
+    String(row.sequenceEpoch),
+    String(row.lastEmitted),
+    String(row.completeThrough),
+  ]);
+}
+
+/** The one Sequence Epoch every source reported. */
+function reportedEpoch(body: Record<string, unknown>): string {
+  const epochs = new Set(declared(body).map(([epoch]) => epoch));
+  expect(epochs.size, JSON.stringify(body)).toBe(1);
+  return [...epochs][0] ?? "";
 }
 
 async function waitForVerdict(

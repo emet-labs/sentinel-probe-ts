@@ -12,6 +12,12 @@ import {
   VerdictOutcome,
 } from "../../src/generated";
 import { createProbeTracer } from "../../src/emission/otel-bridge";
+import { createSequenceAllocator } from "../../src/emission/sequence";
+import {
+  buildCompletenessSignal,
+  createCompletenessHeartbeat,
+} from "../../src/otlp/completeness";
+import { createCompletenessExporter } from "../../src/otlp/completeness-exporter";
 import {
   probeSpanAttributes,
   type ProbeSpanFields,
@@ -77,6 +83,68 @@ describe.skipIf(!enabled)("OTLP round trip", () => {
       ),
       uncharged.logs,
     ).toBe(true);
+  });
+
+  it("accepts a restarted allocator's strictly greater Sequence Epoch and refuses the old one (#461)", async () => {
+    expect(existsSync(peripheryBin), peripheryBin).toBe(true);
+    const receiver = await startVerdictLogReceiver();
+    receivers.push(receiver);
+    const logs: string[] = [];
+    const periphery = await startPeriphery(receiver.url, logs, children);
+    try {
+      // A pinned producer clock: the restart does not move it, so only the
+      // persisted epoch makes the second one greater.
+      const nanos = 1_794_000_000_000_000_000n;
+      const clock = { nowUnixNanos: () => nanos };
+      const exporter = createCompletenessExporter({
+        sentinelBaseUrl: periphery.base,
+        sourceHandle: "sagashop-order",
+      });
+      const first = createSequenceAllocator({ clock });
+      const firstEpoch = first.epoch();
+      const [declared] = await createCompletenessHeartbeat({
+        source: first,
+        exporter,
+        clock,
+        intervalMs: 0,
+      }).report();
+      expect(declared, logs.join("")).toMatchObject({
+        sequenceEpoch: firstEpoch,
+        lastEmitted: 0n,
+        completeThrough: 0n,
+        status: 200,
+        accepted: true,
+      });
+
+      const restarted = createSequenceAllocator({
+        clock,
+        previousEpoch: firstEpoch,
+      });
+      const [after] = await createCompletenessHeartbeat({
+        source: restarted,
+        exporter,
+        clock,
+        intervalMs: 0,
+      }).report();
+      expect(after?.status, logs.join("")).toBe(200);
+      expect((after?.sequenceEpoch ?? 0n) > firstEpoch).toBe(true);
+
+      const stale = await exporter.export(
+        buildCompletenessSignal({
+          sequenceEpoch: firstEpoch,
+          lastEmitted: 0n,
+          completeThrough: 0n,
+          acknowledgedFilterEpoch: 0n,
+          activity: "active",
+          reportedAtNanos: nanos,
+          activitySinceNanos: nanos,
+        }),
+      );
+      expect(stale.status, stale.body).toBe(409);
+      expect(stale.body).toContain("RegressedEpoch");
+    } finally {
+      await stop(periphery.proc);
+    }
   });
 });
 

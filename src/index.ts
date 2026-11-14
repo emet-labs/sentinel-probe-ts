@@ -67,6 +67,42 @@ export {
 } from "./enforcement/enforcement-gate";
 export { remainingTransportBudgetNs } from "./enforcement/monotonic-budget";
 
+// Sequence numbers and completeness (#461)
+export {
+  createSequenceAllocator,
+  SequenceError,
+  SEQUENCE_MAX,
+  type SequenceAllocator,
+  type SequenceAllocatorOptions,
+  type SequenceDeclaration,
+  type SequenceErrorCode,
+  type SequenceSlot,
+  type EpochDeclaration,
+  type FilteredRange,
+  type UnixClock,
+} from "./emission/sequence";
+export {
+  buildCompletenessSignal,
+  createCompletenessHeartbeat,
+  CompletenessHeartbeatError,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  type CompletenessHeartbeat,
+  type CompletenessHeartbeatErrorCode,
+  type CompletenessHeartbeatOptions,
+  type CompletenessReport,
+  type CompletenessSignalFields,
+  type DeclarationSource,
+  type HeartbeatTimers,
+  type SourceActivity,
+} from "./otlp/completeness";
+export {
+  createCompletenessExporter,
+  type CompletenessExporter,
+  type CompletenessExporterOptions,
+  type CompletenessExportOutcome,
+} from "./otlp/completeness-exporter";
+export { rejectedSpans } from "./otlp/partial-success";
+
 // Config
 export { loadSourceTierConfig, tierForHandle } from "./config/source-tier";
 export { sourceTierConfigSchema, type SourceTierConfig } from "./config/schema";

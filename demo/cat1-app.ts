@@ -6,38 +6,52 @@
  * `SentinelDecisionService.Decide` is not called. Commands are JSON lines on
  * stdin; results are JSON lines on stdout. Observation Time is assigned by
  * Sentinel, not by this process.
+ *
+ * Each source owns one SDK sequence allocator and one completeness heartbeat
+ * (#461); this process never builds a completeness signal by hand. The
+ * heartbeat's timer is off and the producer clock is pinned, so a run is
+ * deterministic: the first Sequence Epoch is 1700000000000 and each later
+ * one is the next integer.
  */
 
 import { createInterface } from "node:readline";
-import { create, toBinary } from "@bufbuild/protobuf";
 import type { FilterStore } from "../src/client/filter-store";
 import { createProbeTracer } from "../src/emission/otel-bridge";
+import {
+  createSequenceAllocator,
+  type SequenceAllocator,
+  type SequenceSlot,
+  type UnixClock,
+} from "../src/emission/sequence";
 import {
   probeSpanAttributes,
   type ProbeSpanFields,
 } from "../src/emission/span-to-event";
+import { Sensitivity } from "../src/generated";
 import {
-  OccurrenceTimeSchema,
-  ProducerCompletenessSignalSchema,
-  Sensitivity,
-  SourceActivityState,
-} from "../src/generated";
-import {
-  COMPLETENESS_PAYLOAD_TYPE,
-  encodeProbeLogExport,
-} from "../src/otlp/log-codec";
+  createCompletenessHeartbeat,
+  type CompletenessHeartbeat,
+} from "../src/otlp/completeness";
+import { createCompletenessExporter } from "../src/otlp/completeness-exporter";
 import { startVerdictLogReceiver } from "../src/otlp/log-receiver";
-import { bigintToInt128 } from "../src/util/int128";
 
 const ORDER = "sagashop-order";
 const PAYMENT = "sagashop-payment";
-const PRODUCER_NANOS = 1_700_000_000_000_000_000n;
+/** The pinned producer clock: Occurrence Time and Sequence Epochs derive from it. */
+const PINNED_CLOCK: UnixClock = {
+  nowUnixNanos: () => 1_700_000_000_000_000_000n,
+};
+
+/** One source's allocator, heartbeat, and the slot held for its next Event. */
+interface Source {
+  allocator: SequenceAllocator;
+  heartbeat: CompletenessHeartbeat | undefined;
+  reserved: SequenceSlot | undefined;
+}
 
 interface Command {
   cmd: string;
   sequenceEpoch?: string;
-  last?: string;
-  complete?: string;
   filterEpoch?: string;
   sources?: string;
   mode?: string;
@@ -84,8 +98,6 @@ function commandFrom(line: string): Command {
   return {
     cmd,
     sequenceEpoch: optionalString(parsed, "sequenceEpoch"),
-    last: optionalString(parsed, "last"),
-    complete: optionalString(parsed, "complete"),
     filterEpoch: optionalString(parsed, "filterEpoch"),
     sources: optionalString(parsed, "sources"),
     mode: optionalString(parsed, "mode"),
@@ -115,42 +127,62 @@ function sourcesOf(command: Command): string[] {
   return named.split(",");
 }
 
-async function postCompleteness(
-  base: string,
-  service: string,
+function sourceOf(sources: Map<string, Source>, service: string): Source {
+  const source = sources.get(service);
+  if (source === undefined) {
+    throw new Error(`unknown source ${service}`);
+  }
+  return source;
+}
+
+/** Hold one slot per source for its next Event (a slot open across a publication). */
+function reserve(
+  sources: Map<string, Source>,
   command: Command,
-): Promise<{ status: number; body: string }> {
-  const when = create(OccurrenceTimeSchema, {
-    clockDomainId: "unix",
-    nanoseconds: bigintToInt128(PRODUCER_NANOS),
-    uncertaintyNanoseconds: 0n,
-  });
-  const last = command.last;
-  const complete = command.complete;
-  const signal = create(ProducerCompletenessSignalSchema, {
-    sequenceEpoch: BigInt(required(command, "sequenceEpoch")),
-    lastEmitted: last === undefined ? undefined : BigInt(last),
-    completeThrough: complete === undefined ? undefined : BigInt(complete),
-    producerReportedAt: when,
-    acknowledgedFilterEpoch: BigInt(required(command, "filterEpoch")),
-    activity: SourceActivityState.ACTIVE,
-    activitySince: when,
-  });
-  const response = await fetch(`${base}/v1/logs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-protobuf",
-      "x-sentinel-source-handle": service,
-    },
-    body: Buffer.from(
-      encodeProbeLogExport({
-        payloadType: COMPLETENESS_PAYLOAD_TYPE,
-        body: toBinary(ProducerCompletenessSignalSchema, signal),
-        attributes: [{ key: "sentinel.source_handle", value: service }],
-      }),
-    ),
-  });
-  return { status: response.status, body: await response.text() };
+): Record<string, unknown> {
+  const reserved: Array<{
+    service: string;
+    sequenceEpoch: string;
+    sequence: string;
+  }> = [];
+  for (const service of sourcesOf(command)) {
+    const source = sourceOf(sources, service);
+    if (source.reserved !== undefined) {
+      throw new Error(`${service} already holds a reserved slot`);
+    }
+    const slot = source.allocator.allocate();
+    source.reserved = slot;
+    reserved.push({
+      service,
+      sequenceEpoch: slot.epoch.toString(),
+      sequence: slot.number.toString(),
+    });
+  }
+  return { reserved };
+}
+
+/** One heartbeat report per source. */
+async function report(
+  sources: Map<string, Source>,
+  command: Command,
+): Promise<Record<string, unknown>> {
+  const results: Array<Record<string, unknown>> = [];
+  for (const service of sourcesOf(command)) {
+    const heartbeat = sourceOf(sources, service).heartbeat;
+    if (heartbeat === undefined) {
+      throw new Error("connect before reporting");
+    }
+    for (const sent of await heartbeat.report()) {
+      results.push({
+        service,
+        status: sent.status,
+        sequenceEpoch: sent.sequenceEpoch.toString(),
+        lastEmitted: sent.lastEmitted.toString(),
+        completeThrough: sent.completeThrough.toString(),
+      });
+    }
+  }
+  return { results };
 }
 
 async function exportSpan(options: {
@@ -160,6 +192,9 @@ async function exportSpan(options: {
   fields: ProbeSpanFields;
   domain: Record<string, string>;
   filterStore: FilterStore;
+  source: Source;
+  /** The host chose the slot (an explicit override or a reserved slot). */
+  slotChosen: boolean;
 }): Promise<string[]> {
   const probe = createProbeTracer({
     tracerName: options.sourceHandle,
@@ -168,11 +203,18 @@ async function exportSpan(options: {
       sourceHandle: options.sourceHandle,
     },
     filterStore: options.filterStore,
+    sequence: options.source.allocator,
   });
   try {
+    const attributes = probeSpanAttributes(options.fields);
+    if (!options.slotChosen) {
+      // The SDK allocates the slot when the span starts.
+      delete attributes["sentinel.sequence.epoch"];
+      delete attributes["sentinel.sequence.number"];
+    }
     const span = probe.tracer.startSpan(options.name, {
       attributes: {
-        ...probeSpanAttributes(options.fields),
+        ...attributes,
         ...options.domain,
       },
       // Pinned so a second export of the same command is the same evidence.
@@ -187,15 +229,32 @@ async function exportSpan(options: {
   }
 }
 
+/**
+ * The slot an Event uses: the explicit override, else the source's reserved
+ * slot, else none (the SDK allocates at span start).
+ */
+function slotFor(command: Command, source: Source): SequenceSlot | undefined {
+  if (command.sequenceEpoch !== undefined) {
+    return {
+      epoch: BigInt(command.sequenceEpoch),
+      number: BigInt(command.sequence ?? "1"),
+    };
+  }
+  const reserved = source.reserved;
+  source.reserved = undefined;
+  return reserved;
+}
+
 function spanFields(
   command: Command,
   eventId: string,
   parentEventId: string | undefined,
+  slot: SequenceSlot | undefined,
 ): ProbeSpanFields {
   return {
     eventId,
-    sequenceEpoch: BigInt(required(command, "sequenceEpoch")),
-    sequenceNumber: BigInt(command.sequence ?? "1"),
+    sequenceEpoch: slot?.epoch ?? 0n,
+    sequenceNumber: slot?.number ?? 0n,
     schemaVersion: "sagashop-contract-v1",
     acknowledgedFilterEpoch: BigInt(required(command, "filterEpoch")),
     claimedSensitivity: Sensitivity.INTERNAL,
@@ -206,27 +265,39 @@ function spanFields(
 async function emit(
   base: string,
   filterStore: FilterStore,
+  sources: Map<string, Source>,
   command: Command,
 ): Promise<Record<string, unknown>> {
   const orderId = required(command, "orderId");
   const mode = required(command, "mode");
   const refusals: string[] = [];
   const charge = async (): Promise<void> => {
+    const source = sourceOf(sources, PAYMENT);
+    const slot = slotFor(command, source);
     refusals.push(
       ...(await exportSpan({
         base,
         sourceHandle: PAYMENT,
         name: "sagashop.payment.charge.completed",
-        fields: spanFields(command, required(command, "chargeId"), undefined),
+        fields: spanFields(
+          command,
+          required(command, "chargeId"),
+          undefined,
+          slot,
+        ),
         domain: {
           "sagashop.payment.status": required(command, "chargeStatus"),
           "sagashop.order.id": orderId,
         },
         filterStore,
+        source,
+        slotChosen: slot !== undefined,
       })),
     );
   };
   const ship = async (): Promise<void> => {
+    const source = sourceOf(sources, ORDER);
+    const slot = slotFor(command, source);
     refusals.push(
       ...(await exportSpan({
         base,
@@ -236,9 +307,12 @@ async function emit(
           command,
           required(command, "shipId"),
           command.parentEventId,
+          slot,
         ),
         domain: { "sagashop.order.id": orderId },
         filterStore,
+        source,
+        slotChosen: slot !== undefined,
       })),
     );
   };
@@ -267,25 +341,27 @@ async function emit(
 async function dispatch(
   base: string,
   filterStore: FilterStore,
+  sources: Map<string, Source>,
   command: Command,
 ): Promise<Record<string, unknown>> {
-  if (command.cmd === "completeness") {
-    const results: Array<{ service: string; status: number; body: string }> =
-      [];
-    for (const service of sourcesOf(command)) {
-      const posted = await postCompleteness(base, service, command);
-      results.push({ service, status: posted.status, body: posted.body });
-    }
-    return { results };
+  if (command.cmd === "reserve") {
+    return reserve(sources, command);
+  }
+  if (command.cmd === "report") {
+    return report(sources, command);
   }
   if (command.cmd === "filter") {
     const epoch = filterStore.getEpoch();
     return { epoch: epoch === undefined ? null : epoch.toString() };
   }
   if (command.cmd === "emit") {
-    return emit(base, filterStore, command);
+    return emit(base, filterStore, sources, command);
   }
   if (command.cmd === "quit") {
+    // Go silent: no final report.
+    for (const source of sources.values()) {
+      source.heartbeat?.stop();
+    }
     return {};
   }
   throw new Error(`unknown command ${command.cmd}`);
@@ -293,6 +369,16 @@ async function dispatch(
 
 async function main(): Promise<void> {
   const receiver = await startVerdictLogReceiver();
+  const sources = new Map<string, Source>(
+    [ORDER, PAYMENT].map((service) => [
+      service,
+      {
+        allocator: createSequenceAllocator({ clock: PINNED_CLOCK }),
+        heartbeat: undefined,
+        reserved: undefined,
+      },
+    ]),
+  );
   write({ ready: true, probeLogUrl: receiver.url });
   let base = "";
   const lines = createInterface({ input: process.stdin });
@@ -306,13 +392,31 @@ async function main(): Promise<void> {
       try {
         if (command.cmd === "connect") {
           base = required(command, "base");
+          for (const [service, source] of sources) {
+            source.heartbeat?.stop();
+            source.heartbeat = createCompletenessHeartbeat({
+              source: source.allocator,
+              exporter: createCompletenessExporter({
+                sentinelBaseUrl: base,
+                sourceHandle: service,
+              }),
+              filterStore: receiver.filterStore(),
+              clock: PINNED_CLOCK,
+              intervalMs: 0,
+            });
+          }
           write({ ok: true, cmd: "connect" });
           continue;
         }
         if (base.length === 0) {
           throw new Error("connect before emitting");
         }
-        const result = await dispatch(base, receiver.filterStore(), command);
+        const result = await dispatch(
+          base,
+          receiver.filterStore(),
+          sources,
+          command,
+        );
         write({ ok: true, cmd: command.cmd, ...result });
       } catch (error) {
         const message =

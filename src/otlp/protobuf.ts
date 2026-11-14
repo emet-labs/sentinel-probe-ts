@@ -124,7 +124,7 @@ export class ProtoReader {
     this.pos += count;
   }
 
-  private varint(): bigint {
+  varint(): bigint {
     let result = 0n;
     let shift = 0n;
     for (let i = 0; i < MAX_VARINT_BYTES; i += 1) {

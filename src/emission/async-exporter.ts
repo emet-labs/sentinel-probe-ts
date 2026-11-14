@@ -48,11 +48,18 @@ export interface AsyncExportOptions {
   queueSize?: number;
   /** Maximum Events per POST. Default 16. */
   maxBatchSize?: number;
-  /** Attempts per POST, counting the first, on transport errors. Default 4. */
+  /**
+   * Attempts per POST, counting the first. Retried on a transport error and
+   * on HTTP 408, 425, 429, 500, 502, 503 and 504 (the Probe SDK retry
+   * policy, `sdk/README.md`); any other HTTP status is final. Default 5.
+   */
   maxAttempts?: number;
   /** First retry delay in ms; doubles per attempt with jitter. Default 100. */
   initialBackoffMs?: number;
-  /** Cap on the retry delay in ms. Default 2000. */
+  /**
+   * Cap on every retry delay in ms, including a server `Retry-After` on a 429
+   * or 503. Default 5000.
+   */
   maxBackoffMs?: number;
   /** Per-request timeout in ms. A timeout is a transport error. Default 10000. */
   requestTimeoutMs?: number;
@@ -77,8 +84,12 @@ const MAX_BODY_CHARS = 512;
 /**
  * Bounded queue and single sender for ended spans. `enqueue` never blocks
  * and never throws; every outcome ends in `markExported` or `markFailed` on
- * the span's slot. Retries cover transport errors only: an HTTP response,
- * even a 5xx, is final, because Sentinel answered.
+ * the span's slot. Retries follow the Probe SDK retry policy (`sdk/README.md`):
+ * transport errors and HTTP 408, 425, 429, 500, 502, 503 and 504 are retried
+ * with exponential backoff and jitter, honoring a capped `Retry-After` on 429
+ * and 503; every other HTTP status is final. A slot is marked exported only
+ * after a delivered 2xx, so `complete_through` never passes a failed or
+ * in-flight export.
  *
  * Duplicate Event id policy: when Sentinel refuses a second delivery of an
  * Event id it holds (`evidence_conflict` / `identity_conflict`), the error
@@ -105,9 +116,9 @@ export class SpanExportQueue {
     this.cfg = {
       queueSize: positive(options.queueSize, 2048),
       maxBatchSize: positive(options.maxBatchSize, 16),
-      maxAttempts: positive(options.maxAttempts, 4),
+      maxAttempts: positive(options.maxAttempts, 5),
       initialBackoffMs: options.initialBackoffMs ?? 100,
-      maxBackoffMs: options.maxBackoffMs ?? 2000,
+      maxBackoffMs: options.maxBackoffMs ?? 5000,
       requestTimeoutMs: positive(options.requestTimeoutMs, 10_000),
       flushTimeoutMs: positive(options.flushTimeoutMs, 10_000),
       fetch: options.fetch ?? fetch,
@@ -198,7 +209,11 @@ export class SpanExportQueue {
         }
         return;
       }
-      if (batch.length > 1 && failure.kind !== "transport") {
+      if (
+        batch.length > 1 &&
+        failure.kind !== "transport" &&
+        !isRetryableStatus(failure.details.status)
+      ) {
         // One refused Event must not fail its neighbours: resend one by one.
         for (const item of batch) await this.send([item]);
         return;
@@ -235,6 +250,7 @@ export class SpanExportQueue {
     for (let attempt = 1; attempt <= this.cfg.maxAttempts; attempt += 1) {
       let status: number;
       let bytes: Uint8Array;
+      let retryAfterMs: number | undefined;
       try {
         const response = await this.cfg.fetch(this.url, {
           method: "POST",
@@ -246,6 +262,10 @@ export class SpanExportQueue {
           signal: AbortSignal.timeout(this.cfg.requestTimeoutMs),
         });
         status = response.status;
+        retryAfterMs = retryAfterOf(
+          status,
+          response.headers.get("retry-after"),
+        );
         bytes = new Uint8Array(await response.arrayBuffer());
       } catch (error) {
         last = error;
@@ -256,6 +276,10 @@ export class SpanExportQueue {
       }
       if (status < 200 || status > 299) {
         const text = new TextDecoder().decode(bytes).slice(0, MAX_BODY_CHARS);
+        if (isRetryableStatus(status) && attempt < this.cfg.maxAttempts) {
+          await this.cfg.sleep(this.backoff(attempt, retryAfterMs));
+          continue;
+        }
         return new ProbeDeliveryError(
           "http",
           `Sentinel answered HTTP ${String(status)}: ${text}`,
@@ -305,12 +329,20 @@ export class SpanExportQueue {
     );
   }
 
-  private backoff(attempt: number): number {
+  /**
+   * Exponential backoff with jitter, floored by a server `Retry-After` and
+   * always capped at `maxBackoffMs`.
+   */
+  private backoff(attempt: number, retryAfterMs?: number): number {
     const exp = Math.min(
       this.cfg.maxBackoffMs,
       this.cfg.initialBackoffMs * 2 ** (attempt - 1),
     );
-    return exp * (0.5 + Math.random() / 2);
+    const jittered = exp * (0.5 + Math.random() / 2);
+    return Math.min(
+      this.cfg.maxBackoffMs,
+      Math.max(jittered, retryAfterMs ?? 0),
+    );
   }
 
   private fail(items: Item[], error: ProbeDeliveryError): void {
@@ -332,6 +364,27 @@ function isDuplicateEventIdRefusal(message: string | undefined): boolean {
     (message.includes("evidence_conflict") ||
       message.includes("identity_conflict"))
   );
+}
+
+/** The statuses the Probe SDK retry policy retries; every other status is final. */
+const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([
+  408, 425, 429, 500, 502, 503, 504,
+]);
+
+function isRetryableStatus(status: number | undefined): boolean {
+  return status !== undefined && RETRYABLE_STATUSES.has(status);
+}
+
+/** `Retry-After` in ms, honored on 429 and 503 only; delta-seconds or an HTTP-date. */
+function retryAfterOf(
+  status: number,
+  header: string | null,
+): number | undefined {
+  if (header === null || (status !== 429 && status !== 503)) return undefined;
+  const text = header.trim();
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const at = Date.parse(text);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
 }
 
 function positive(value: number | undefined, fallback: number): number {

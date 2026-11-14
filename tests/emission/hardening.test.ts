@@ -295,6 +295,102 @@ describe("bounded async exporter", () => {
     expect(allocator.declaration().completeThrough).toBe(1n);
   });
 
+  it.each([408, 425, 429, 500, 502, 503, 504])(
+    "retries HTTP %i, then succeeds",
+    async (status) => {
+      const f = scriptedFetch((n) =>
+        n < 3 ? new Response("later", { status }) : ok(),
+      );
+      const { allocator, errors, probe } = setup({
+        fetch: f.fn,
+        sleep: noSleep,
+      });
+      probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+      await probe.flush();
+      expect(f.calls).toHaveLength(3);
+      expect(errors).toEqual([]);
+      expect(allocator.declaration().completeThrough).toBe(1n);
+    },
+  );
+
+  it.each([400, 401, 403, 404, 409, 413, 422])(
+    "treats HTTP %i as final",
+    async (status) => {
+      const f = scriptedFetch(() => new Response("no", { status }));
+      const { allocator, errors, probe } = setup({
+        fetch: f.fn,
+        sleep: noSleep,
+      });
+      probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+      await probe.flush();
+      expect(f.calls).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ kind: "http" });
+      expect(allocator.declaration().completeThrough).toBe(0n);
+    },
+  );
+
+  it("marks the slot FAILED when a retryable status outlasts the attempts", async () => {
+    const f = scriptedFetch(() => new Response("busy", { status: 503 }));
+    const { allocator, errors, probe } = setup({
+      fetch: f.fn,
+      sleep: noSleep,
+      maxAttempts: 3,
+    });
+    probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+    probe.tracer.startSpan("k", { attributes: attrs("e2") }).end();
+    await probe.flush();
+    // One POST sequence for the batch, not a per-Event resend after exhaustion.
+    expect(f.calls).toHaveLength(3);
+    expect(errors[0]).toMatchObject({ kind: "http", details: { status: 503 } });
+    expect(allocator.declaration().completeThrough).toBe(0n);
+  });
+
+  it("honors Retry-After on 429 and 503, capped at the backoff cap", async () => {
+    const sleeps: number[] = [];
+    const f = scriptedFetch((n) =>
+      n === 1
+        ? new Response("slow", { status: 429, headers: { "retry-after": "2" } })
+        : n === 2
+          ? new Response("slow", {
+              status: 503,
+              headers: { "retry-after": "3600" },
+            })
+          : ok(),
+    );
+    const { errors, probe } = setup({
+      fetch: f.fn,
+      maxBackoffMs: 5000,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return Promise.resolve();
+      },
+    });
+    probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+    await probe.flush();
+    expect(errors).toEqual([]);
+    expect(sleeps).toEqual([2000, 5000]);
+  });
+
+  it("ignores Retry-After on other statuses", async () => {
+    const sleeps: number[] = [];
+    const f = scriptedFetch((n) =>
+      n === 1
+        ? new Response("x", { status: 500, headers: { "retry-after": "4" } })
+        : ok(),
+    );
+    const { probe } = setup({
+      fetch: f.fn,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return Promise.resolve();
+      },
+    });
+    probe.tracer.startSpan("k", { attributes: attrs("e1") }).end();
+    await probe.flush();
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]!).toBeLessThanOrEqual(100);
+  });
+
   it("marks the slot FAILED after N transport attempts", async () => {
     const f = scriptedFetch(() => new TypeError("fetch failed"));
     const { allocator, errors, probe } = setup({ fetch: f.fn, maxAttempts: 3 });

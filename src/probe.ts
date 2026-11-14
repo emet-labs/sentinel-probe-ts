@@ -66,7 +66,9 @@ export interface SentinelProbeOptions {
   /**
    * Bounded async exporter: queue size (overflow drops the newest Event and
    * marks its slot FAILED), batch size, retry attempts and backoff
-   * (transport errors only), timeouts.
+   * (the Probe SDK retry policy: transport errors and HTTP 408, 425, 429,
+   * 500, 502, 503, 504; 5 attempts, 100 ms base, 5 s cap by default; see
+   * `sdk/README.md`), timeouts.
    */
   export?: AsyncExportOptions;
   /** Rate-limited error log; default `console.warn`. */

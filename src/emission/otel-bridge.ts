@@ -1,33 +1,15 @@
 import type {
   ReadableSpan,
-  SpanExporter,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
 import type { Attributes, AttributeValue, Tracer } from "@opentelemetry/api";
 import { resourceFromAttributes } from "@opentelemetry/resources";
-import {
-  BasicTracerProvider as Provider,
-  SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+import { BasicTracerProvider as Provider } from "@opentelemetry/sdk-trace-base";
 import type { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
-import { ExportResultCode, type ExportResult } from "@opentelemetry/core";
-import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
-import {
-  CompressionAlgorithm,
-  OTLPExporterBase,
-} from "@opentelemetry/otlp-exporter-base";
-import {
-  convertLegacyHttpOptions,
-  createOtlpHttpExportDelegate,
-} from "@opentelemetry/otlp-exporter-base/node-http";
-import {
-  ProtobufTraceSerializer,
-  TraceExporterMetricsHelper,
-} from "@opentelemetry/otlp-transformer";
 import type { FilterStore } from "../client/filter-store";
 import type { ProducerEvent } from "../generated";
 import { applyFilter } from "../filter/apply-filter";
-import { rejectedSpans } from "../otlp/partial-success";
+import { SpanExportQueue, type AsyncExportOptions } from "./async-exporter";
 import type { SequenceAllocator, SequenceSlot } from "./sequence";
 import {
   assertExportableProbeSpan,
@@ -74,6 +56,30 @@ export interface EmissionOptions {
    * tenant, data class). Provenance belongs here, never on a span.
    */
   resourceAttributes?: Attributes;
+  /**
+   * Export a span whose remote parent carries no `sentinel.parent.event.id`
+   * (a caller that is not a Probe: a browser, curl, a harness driver) as a
+   * causal ROOT. Default false: such a span is refused. When true, the
+   * exported copy has no parent span id at all and no causal edge, so a
+   * Binding that needs the edge stays Inconclusive. The span the host holds
+   * is not modified. A local (non-remote) parent without an Event id is
+   * still refused.
+   */
+  allowUnattributedRemoteParent?: boolean;
+  /**
+   * Called for every Event that did not reach Sentinel (validation, encode,
+   * transport, HTTP refusal, queue overflow). Never called from inside host
+   * code paths in a way that can throw: a throwing callback is swallowed.
+   */
+  onError?: (error: Error) => void;
+  /** Bounded async exporter tuning: queue, retries, timeouts. */
+  export?: AsyncExportOptions;
+  /**
+   * Rate-limited error log. Default `console.warn`; at most one line per
+   * `logIntervalMs` (default 30000), with a count of suppressed errors.
+   */
+  logger?: (message: string) => void;
+  logIntervalMs?: number;
 }
 
 export interface ProbeOtlpExport {
@@ -98,8 +104,7 @@ export interface ProbeTracer {
 const SOURCE_HANDLE_HEADER = "x-sentinel-source-handle";
 const SEQUENCE_EPOCH_ATTRIBUTE = "sentinel.sequence.epoch";
 const SEQUENCE_NUMBER_ATTRIBUTE = "sentinel.sequence.number";
-/** OTel's component type for the OTLP/HTTP span exporter. */
-const OTLP_HTTP_SPAN_EXPORTER = "otlp_http_span_exporter";
+const MAX_REFUSALS = 100;
 
 export function createProbeTracer(opts: EmissionOptions): ProbeTracer {
   const refusals: ProbeSpanExportError[] = [];
@@ -111,6 +116,12 @@ export function createProbeTracer(opts: EmissionOptions): ProbeTracer {
         refusals,
         opts.filterStore,
         opts.sequence,
+        {
+          allowUnattributedRemoteParent:
+            opts.allowUnattributedRemoteParent === true,
+          onError: errorReporter(opts),
+          ...(opts.export === undefined ? {} : { export: opts.export }),
+        },
       ),
     );
   }
@@ -140,8 +151,14 @@ export function createProbeTracer(opts: EmissionOptions): ProbeTracer {
   };
 }
 
+interface ProcessorOptions {
+  allowUnattributedRemoteParent: boolean;
+  onError: (error: Error) => void;
+  export?: AsyncExportOptions;
+}
+
 class ProbeOtlpSpanProcessor implements SpanProcessor {
-  private readonly inner: SimpleSpanProcessor;
+  private readonly queue: SpanExportQueue;
   private readonly stamped = new WeakMap<object, SequenceSlot>();
 
   constructor(
@@ -149,6 +166,7 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
     private readonly refusals: ProbeSpanExportError[],
     private readonly filterStore: FilterStore | undefined,
     private readonly sequence: SequenceAllocator | undefined,
+    private readonly options: ProcessorOptions,
   ) {
     const sourceHandle = otlp.sourceHandle.trim();
     if (sourceHandle === "") {
@@ -156,59 +174,95 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
         "x-sentinel-source-handle must not be blank",
       );
     }
-    const config = {
-      url: tracesUrl(otlp.sentinelBaseUrl),
-      headers: { [SOURCE_HANDLE_HEADER]: sourceHandle },
-      compression: CompressionAlgorithm.NONE,
-    };
-    this.inner = new SimpleSpanProcessor(
-      sequence === undefined
-        ? new OTLPTraceExporter(config)
-        : new SequenceMarkingExporter(config, sequence, (span) =>
-            this.slotOf(span),
-          ),
+    this.queue = new SpanExportQueue(
+      tracesUrl(otlp.sentinelBaseUrl),
+      { [SOURCE_HANDLE_HEADER]: sourceHandle },
+      sequence,
+      (error) => this.report(error),
+      options.export,
     );
   }
 
-  onStart(
-    span: Parameters<SpanProcessor["onStart"]>[0],
-    parentContext: Parameters<SpanProcessor["onStart"]>[1],
-  ): void {
-    if (
-      this.sequence !== undefined &&
-      (span.attributes[SEQUENCE_EPOCH_ATTRIBUTE] === undefined ||
-        span.attributes[SEQUENCE_NUMBER_ATTRIBUTE] === undefined)
-    ) {
-      const slot = this.sequence.allocate();
-      span.setAttribute(SEQUENCE_EPOCH_ATTRIBUTE, Number(slot.epoch));
-      span.setAttribute(SEQUENCE_NUMBER_ATTRIBUTE, Number(slot.number));
-      this.stamped.set(span, slot);
+  onStart(span: Parameters<SpanProcessor["onStart"]>[0]): void {
+    try {
+      if (
+        this.sequence !== undefined &&
+        (span.attributes[SEQUENCE_EPOCH_ATTRIBUTE] === undefined ||
+          span.attributes[SEQUENCE_NUMBER_ATTRIBUTE] === undefined)
+      ) {
+        const slot = this.sequence.allocate();
+        span.setAttribute(SEQUENCE_EPOCH_ATTRIBUTE, Number(slot.epoch));
+        span.setAttribute(SEQUENCE_NUMBER_ATTRIBUTE, Number(slot.number));
+        this.stamped.set(span, slot);
+      }
+    } catch (error) {
+      this.report(asError(error));
     }
-    this.inner.onStart(span, parentContext);
   }
 
+  /**
+   * Never throws into host code. A span that cannot be exported marks its
+   * slot FAILED, so `complete_through` never passes it, and the error goes
+   * to `onError` and the rate-limited log.
+   */
   onEnd(span: ReadableSpan): void {
-    const slot = this.sequence === undefined ? undefined : this.slotOf(span);
+    let slot: SequenceSlot | undefined;
     try {
-      assertExportableProbeSpan(span);
-      const dropped = this.filterDropEpoch(span);
+      slot = this.sequence === undefined ? undefined : this.slotOf(span);
+      const exported = this.withoutUnattributedRemoteParent(span);
+      assertExportableProbeSpan(exported);
+      const dropped = this.filterDropEpoch(exported);
       if (dropped !== undefined) {
         if (slot !== undefined) {
           this.sequence?.markFiltered(slot, dropped);
         }
         return;
       }
+      this.queue.enqueue(exported, slot);
     } catch (error) {
-      if (slot !== undefined) {
-        this.sequence?.markFailed(slot);
+      try {
+        if (slot !== undefined) {
+          this.sequence?.markFailed(slot);
+        }
+        const err = asError(error);
+        if (err instanceof ProbeSpanExportError) {
+          if (this.refusals.length >= MAX_REFUSALS) this.refusals.shift();
+          this.refusals.push(err);
+        }
+        this.report(err);
+      } catch {
+        // Nothing may propagate out of the span-end path.
       }
-      if (error instanceof ProbeSpanExportError) {
-        this.refusals.push(error);
-        throw error;
-      }
-      throw error;
     }
-    this.inner.onEnd(span);
+  }
+
+  private report(error: Error): void {
+    try {
+      this.options.onError(error);
+    } catch {
+      // A throwing callback must not reach host code.
+    }
+  }
+
+  /**
+   * The span to export. With the option on, a span whose remote parent names
+   * no Event is a copy with no parent span id: the periphery refuses a span
+   * that names a parent span id without a parent Event id.
+   */
+  private withoutUnattributedRemoteParent(span: ReadableSpan): ReadableSpan {
+    const parent = span.parentSpanContext;
+    if (
+      !this.options.allowUnattributedRemoteParent ||
+      parent === undefined ||
+      parent.isRemote !== true ||
+      hasText(span.attributes[PARENT_EVENT_ID_ATTRIBUTE])
+    ) {
+      return span;
+    }
+    const copy: unknown = Object.create(span, {
+      parentSpanContext: { value: undefined, enumerable: true },
+    });
+    return isReadableSpan(copy) ? copy : span;
   }
 
   /**
@@ -236,86 +290,51 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
   }
 
   forceFlush(): Promise<void> {
-    return this.inner.forceFlush();
+    return this.queue.flush();
   }
 
   shutdown(): Promise<void> {
-    return this.inner.shutdown();
+    return this.queue.shutdown();
   }
 }
 
-/**
- * OTel's OTLP/HTTP protobuf trace exporter, assembled from the same parts
- * `OTLPTraceExporter` uses (transport, retry, partial-success warning), with a
- * serializer that also reads `rejected_spans` from each response (#461).
- *
- * OTel 0.221.0 calls `deserializeResponse` and then the export callback
- * synchronously in one promise handler, so the count recorded by the tap is
- * the one for the export whose callback reads it. A 2xx response that was
- * never deserialized (its body could not be read) leaves no count, and the
- * export is not counted as a success.
- */
-class SequenceMarkingExporter implements SpanExporter {
-  private readonly inner: OTLPExporterBase<ReadableSpan[]>;
-  private tapped: bigint | "undecodable" | undefined;
+function isReadableSpan(value: unknown): value is ReadableSpan {
+  return typeof value === "object" && value !== null && "attributes" in value;
+}
 
-  constructor(
-    config: ConstructorParameters<typeof OTLPTraceExporter>[0] & object,
-    private readonly sequence: SequenceAllocator,
-    private readonly slotOf: (span: ReadableSpan) => SequenceSlot | undefined,
-  ) {
-    const serializer: typeof ProtobufTraceSerializer = {
-      serializeRequest: (spans) =>
-        ProtobufTraceSerializer.serializeRequest(spans),
-      deserializeResponse: (data) => {
-        try {
-          this.tapped = rejectedSpans(data);
-        } catch {
-          this.tapped = "undecodable";
-        }
-        return ProtobufTraceSerializer.deserializeResponse(data);
-      },
-    };
-    this.inner = new OTLPExporterBase(
-      createOtlpHttpExportDelegate(
-        convertLegacyHttpOptions(config, "TRACES", "v1/traces", {
-          "Content-Type": "application/x-protobuf",
-        }),
-        serializer,
-        OTLP_HTTP_SPAN_EXPORTER,
-        TraceExporterMetricsHelper,
-        undefined,
-      ),
-    );
-  }
+const PARENT_EVENT_ID_ATTRIBUTE = "sentinel.parent.event.id";
 
-  export(
-    spans: ReadableSpan[],
-    resultCallback: (result: ExportResult) => void,
-  ): void {
-    this.tapped = undefined;
-    this.inner.export(spans, (result) => {
-      const rejected = this.tapped;
-      this.tapped = undefined;
-      const exported =
-        result.code === ExportResultCode.SUCCESS && rejected === 0n;
-      for (const span of spans) {
-        const slot = this.slotOf(span);
-        if (slot === undefined) continue;
-        if (exported) this.sequence.markExported(slot);
-        else this.sequence.markFailed(slot);
+function hasText(value: AttributeValue | undefined): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+/** `onError` plus a log line at most once per interval. */
+function errorReporter(opts: EmissionOptions): (error: Error) => void {
+  const log = opts.logger ?? ((message: string) => console.warn(message));
+  const interval = opts.logIntervalMs ?? 30_000;
+  let lastLogged = Number.NEGATIVE_INFINITY;
+  let suppressed = 0;
+  return (error) => {
+    const now = Date.now();
+    if (now - lastLogged >= interval) {
+      const extra =
+        suppressed > 0 ? ` (+${String(suppressed)} suppressed)` : "";
+      suppressed = 0;
+      lastLogged = now;
+      try {
+        log(`[sentinel-probe] ${error.message}${extra}`);
+      } catch {
+        // logging must not throw
       }
-      resultCallback(result);
-    });
-  }
-
-  forceFlush(): Promise<void> {
-    return this.inner.forceFlush();
-  }
-
-  shutdown(): Promise<void> {
-    return this.inner.shutdown();
-  }
+    } else {
+      suppressed += 1;
+    }
+    opts.onError?.(error);
+  };
 }
 
 function safeUint(value: AttributeValue | undefined): bigint | undefined {

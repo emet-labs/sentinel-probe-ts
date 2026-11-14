@@ -50,6 +50,18 @@ export {
   type ProbeTracer,
 } from "./emission/otel-bridge";
 
+export {
+  ProbeDeliveryError,
+  type AsyncExportOptions,
+  type ProbeDeliveryErrorKind,
+} from "./emission/async-exporter";
+export {
+  extractParentEventId,
+  injectParentEventId,
+  PARENT_EVENT_ID_HEADER,
+  type PropagationCarrier,
+} from "./propagation";
+
 // OTLP log receiver (Verdicts, DecideResponses, and Event Filters back to this process)
 export {
   startVerdictLogReceiver,

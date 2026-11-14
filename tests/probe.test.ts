@@ -62,6 +62,7 @@ describe("createSentinelProbe", () => {
       schemaVersion: "v1",
       heartbeatIntervalMs: 0,
       completenessExporter: exporter,
+      export: { maxBatchSize: 1 },
     });
     const first = probe.startEvent("thing.requested", { attributes: { a: 1 } });
     first.span.end();
@@ -82,15 +83,20 @@ describe("createSentinelProbe", () => {
   it("does not advance complete_through past a failed export", async () => {
     const sentinel = await fakeSentinel(500);
     const { exporter } = capture();
+    const errors: Error[] = [];
     const probe = await createSentinelProbe({
       sentinelBaseUrl: sentinel.url,
       sourceHandle: "svc",
       schemaVersion: "v1",
       heartbeatIntervalMs: 0,
       completenessExporter: exporter,
+      onError: (error) => errors.push(error),
+      logger: () => {},
     });
     probe.startEvent("thing.requested").span.end();
-    await expect(probe.flush()).rejects.toThrow();
+    await probe.flush();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ kind: "http", details: { status: 500 } });
     const [report] = (await probe.heartbeat?.report()) ?? [];
     expect(report?.lastEmitted).toBe(1n);
     expect(report?.completeThrough).toBe(0n);

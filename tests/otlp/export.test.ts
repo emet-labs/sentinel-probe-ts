@@ -114,7 +114,7 @@ describe("OTLP trace export", () => {
           },
         ],
       });
-      expect(() => span.end()).toThrow(SpanIdPredecessorError);
+      expect(() => span.end()).not.toThrow();
       await probe.flush();
     } finally {
       await probe.shutdown();

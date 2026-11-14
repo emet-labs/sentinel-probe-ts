@@ -8,6 +8,7 @@ import type {
 } from "@opentelemetry/api";
 import type { SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { createFilterStore, type FilterStore } from "./client/filter-store";
+import type { AsyncExportOptions } from "./emission/async-exporter";
 import { createProbeTracer, type ProbeTracer } from "./emission/otel-bridge";
 import {
   createSequenceAllocator,
@@ -54,9 +55,22 @@ export interface SentinelProbeOptions {
   spanProcessors?: SpanProcessor[];
   /**
    * Start the Probe log receiver, which replaces the Event Filter this probe
-   * applies. It binds 127.0.0.1 only.
+   * applies. It binds 127.0.0.1 unless `{ host, port }` says otherwise: a
+   * containerised Probe sets `host: "0.0.0.0"`.
    */
   receiver?: boolean | VerdictLogReceiverOptions;
+  /** Export a span with an unattributed remote parent as a causal root (default false). See `EmissionOptions`. */
+  allowUnattributedRemoteParent?: boolean;
+  /** Called for every Event that did not reach Sentinel. Never throws into the host. */
+  onError?: (error: Error) => void;
+  /**
+   * Bounded async exporter: queue size (overflow drops the newest Event and
+   * marks its slot FAILED), batch size, retry attempts and backoff
+   * (transport errors only), timeouts.
+   */
+  export?: AsyncExportOptions;
+  /** Rate-limited error log; default `console.warn`. */
+  logger?: (message: string) => void;
   /** The last epoch of the previous run, if the host persisted it. */
   previousEpoch?: bigint;
   clock?: UnixClock;
@@ -133,6 +147,14 @@ export async function createSentinelProbe(
         }),
     filterStore,
     sequence,
+    ...(options.allowUnattributedRemoteParent === undefined
+      ? {}
+      : {
+          allowUnattributedRemoteParent: options.allowUnattributedRemoteParent,
+        }),
+    ...(options.onError === undefined ? {} : { onError: options.onError }),
+    ...(options.export === undefined ? {} : { export: options.export }),
+    ...(options.logger === undefined ? {} : { logger: options.logger }),
     ...(options.resourceAttributes === undefined
       ? {}
       : { resourceAttributes: options.resourceAttributes }),

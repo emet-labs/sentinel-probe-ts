@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { create } from "@bufbuild/protobuf";
-import { diag, DiagLogLevel, type DiagLogger } from "@opentelemetry/api";
+import { diag } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -11,10 +11,7 @@ import {
   createSequenceAllocator,
   type SequenceAllocator,
 } from "../../src/emission/sequence";
-import {
-  ProbeSpanExportError,
-  probeSpanAttributes,
-} from "../../src/emission/span-to-event";
+import { probeSpanAttributes } from "../../src/emission/span-to-event";
 import {
   DeliveryMode,
   EventFilterSchema,
@@ -138,11 +135,12 @@ describe("OTel bridge with a sequence allocator", () => {
       otlp: { sentinelBaseUrl: sentinel.url, sourceHandle: "sagashop-payment" },
       sequence: allocator,
       filterStore,
+      export: { maxBatchSize: 1 },
+      logger: () => {},
     });
     try {
       spans(probe);
-      // OTel's SimpleSpanProcessor rejects a flush after a failed export.
-      await probe.flush().catch(() => {});
+      await probe.flush();
     } finally {
       await probe.shutdown();
     }
@@ -168,16 +166,7 @@ describe("OTel bridge with a sequence allocator", () => {
     });
   });
 
-  it("marks failed on 200 with rejected spans, and OTel still warns", async () => {
-    const warnings: unknown[][] = [];
-    const logger: DiagLogger = {
-      error: () => {},
-      warn: (...args: unknown[]) => warnings.push(args),
-      info: () => {},
-      debug: () => {},
-      verbose: () => {},
-    };
-    diag.setLogger(logger, DiagLogLevel.WARN);
+  it("marks failed on 200 with rejected spans", async () => {
     const allocator = createSequenceAllocator({ clock: manualClock(E) });
     await emit(
       // partial_success { rejected_spans: 1 }, then a clean 200.
@@ -193,11 +182,6 @@ describe("OTel bridge with a sequence allocator", () => {
       lastEmitted: 1n,
       completeThrough: 0n,
     });
-    expect(
-      warnings.some((args) =>
-        String(args[0]).includes("Received Partial Success response:"),
-      ),
-    ).toBe(true);
     // FAILED, not lost: a host re-export that succeeds releases the prefix.
     allocator.markExported({ epoch: E, number: 1n });
     expect(allocator.declaration().completeThrough).toBe(1n);
@@ -249,7 +233,7 @@ describe("OTel bridge with a sequence allocator", () => {
       const attributes = hostAttributes("charge-1");
       delete attributes["sentinel.event.id"];
       const span = probe.tracer.startSpan(CHARGE, { attributes });
-      expect(() => span.end()).toThrow(ProbeSpanExportError);
+      expect(() => span.end()).not.toThrow();
     });
     expect(received).toHaveLength(0);
     expect(allocator.declaration()).toMatchObject({

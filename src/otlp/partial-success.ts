@@ -43,3 +43,35 @@ function readPartialSuccess(bytes: Uint8Array, merged: bigint): bigint {
   }
   return rejected;
 }
+
+/**
+ * The `partial_success` of a trace export response, or undefined when the
+ * body carries none (or a zero count with no message). Same decoding as
+ * {@link rejectedSpans}; the message is `error_message`.
+ *
+ * @throws {ProtobufError} when the body does not decode.
+ */
+export function partialSuccessOf(
+  body: Uint8Array,
+): { rejectedSpans: bigint; errorMessage: string } | undefined {
+  const reader = new ProtoReader(body);
+  let rejected = 0n;
+  let message = "";
+  while (!reader.eof()) {
+    const { field, wire } = reader.tag();
+    if (field === 1 && wire === 2) {
+      const inner = new ProtoReader(reader.bytes());
+      while (!inner.eof()) {
+        const tag = inner.tag();
+        if (tag.field === 1 && tag.wire === 0) rejected = inner.varint();
+        else if (tag.field === 2 && tag.wire === 2) message = inner.string();
+        else inner.skip(tag.wire);
+      }
+    } else {
+      reader.skip(wire);
+    }
+  }
+  return rejected === 0n && message === ""
+    ? undefined
+    : { rejectedSpans: rejected, errorMessage: message };
+}

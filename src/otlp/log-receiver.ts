@@ -33,7 +33,7 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface VerdictLogReceiver {
-  /** `http://127.0.0.1:<port>/v1/logs`, the URL Sentinel should POST to. */
+  /** `http://<host>:<port>/v1/logs` (loopback for a wildcard host). */
   readonly url: string;
   readonly port: number;
   verdicts(): readonly Verdict[];
@@ -52,8 +52,16 @@ export interface VerdictLogReceiver {
 }
 
 export interface VerdictLogReceiverOptions {
-  /** TCP port. `0` asks the kernel for an ephemeral loopback port. */
+  /** TCP port. `0` asks the kernel for an ephemeral port. */
   port?: number;
+  /**
+   * Bind address. Default `127.0.0.1`. A containerised Probe must bind
+   * `0.0.0.0` (or `::`) so Sentinel, in another container, can deliver Event
+   * Filters; the receiver is unauthenticated, so expose it only on a private
+   * network. The reported `url` names the loopback address when the host is
+   * a wildcard: advertise the service DNS name to Sentinel yourself.
+   */
+  host?: string;
   /**
    * Store replaced by an Event Filter log. When omitted, the receiver creates
    * one and returns it from `filterStore()`.
@@ -68,7 +76,7 @@ interface Waiter {
 }
 
 /**
- * Serve `POST /v1/logs` on `127.0.0.1`.
+ * Serve `POST /v1/logs` on `options.host` (default `127.0.0.1`).
  * A Verdict log is retained. A DecideResponse log is retained for the
  * enforcement gate. An Event Filter log replaces the filter store.
  * An unspecified action, a `sentinel.request_id` that does not equal the
@@ -96,20 +104,24 @@ export function startVerdictLogReceiver(
     });
   });
   const port = options.port ?? 0;
+  const host = options.host ?? LOOPBACK;
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, LOOPBACK, () => {
+    server.listen(port, host, () => {
       const address = server.address();
       if (address === null || typeof address === "string") {
-        reject(new Error("log receiver did not bind an IPv4 port"));
+        reject(new Error("log receiver did not bind a TCP port"));
         return;
       }
-      if (address.address !== LOOPBACK) {
-        reject(new Error(`log receiver bound ${address.address}`));
-        return;
-      }
+      const wildcard =
+        address.address === "0.0.0.0" || address.address === "::";
+      const shown = wildcard
+        ? LOOPBACK
+        : address.family === "IPv6"
+          ? `[${address.address}]`
+          : address.address;
       resolve({
-        url: `http://${LOOPBACK}:${String(address.port)}${LOGS_PATH}`,
+        url: `http://${shown}:${String(address.port)}${LOGS_PATH}`,
         port: address.port,
         verdicts() {
           return [...verdicts];

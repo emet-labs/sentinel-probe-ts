@@ -158,7 +158,18 @@ export function heartbeatLine(
 export function stopApprovalNarration(hooks: Pick<DemoHooks, "clock">): string {
   const silence =
     hooks.clock.kind === "pinned"
-      ? "the killed role going silent on the Sources page is liveness"
-      : "the killed role going silent on the Sources page a minute later is liveness";
-  return `  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: ${silence}, not a Verdict input (#455). The Verdict page names the open Watermark under Uncertainty, and the Sources page marks it open.`;
+      ? "the killed role going silent on the Sources page moves no Verdict here"
+      : "the killed role going silent on the Sources page a minute later moves no Verdict here";
+  return `  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: ${silence}, because the approval source never delivered on that epoch (#455; \`just demo --unannounced\` shows a death that does). The Verdict page names the open Watermark under Uncertainty, and the Sources page marks it open.`;
+}
+
+/**
+ * Beat 4's narration under `--unannounced` (#455): an unannounced death, with
+ * the configured Liveness Floor named so the presenter says it on screen.
+ */
+export function unannouncedNarration(
+  floorMs: number,
+  heartbeatMs: number,
+): string {
+  return `  The approval role is alive: its last epoch is delivered and closed, and it heartbeats every ${String(heartbeatMs / 1_000)} s. It is killed with no declaration, so nothing announces the death. Sentinel notices only by silence: once it has heard nothing for its ${String(floorMs / 1_000)} s Liveness Floor (configured short for the demo; the default is 60 s), the Sources page reads it silent. Then the executor proceeds with no approval reference. The approval's closed Watermark no longer covers that effect, so the Verdict is Inconclusive and names the silent source. Without #455 the same evidence was a Violate.`;
 }

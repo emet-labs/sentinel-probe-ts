@@ -23,6 +23,7 @@ import {
   runRevocationInFlight,
   runRevokedBeat,
   runStopApprovalBeat,
+  runUnannouncedDeathBeat,
   runValidBeat,
   runWrongTargetBeat,
   snapshot,
@@ -39,7 +40,10 @@ import {
   type VerdictItem,
 } from "../../demo/production-change-driver";
 import { evaluationSettled } from "../../demo/evaluation-queue";
-import { stopApprovalMismatches } from "../../demo/production-change-demo";
+import {
+  stopApprovalMismatches,
+  unannouncedDeathMismatches,
+} from "../../demo/production-change-demo";
 import { classifyFirst, type BeatObservation } from "../../demo/verdict-timing";
 
 const enabled = process.env.SENTINEL_PRODUCTION_CHANGE === "1";
@@ -592,6 +596,83 @@ describe.skipIf(!enabled)(
           posted.push(postsOf(await step()));
         }
         expect(posted, JSON.stringify(posted)).toEqual(steps.map(() => [200]));
+      }
+    }, 90_000);
+
+    it("an unannounced source death reaches the Verdict as Inconclusive (#455, `just demo --unannounced`)", async () => {
+      // Periphery's own clock, so silence can happen at all, with a 4 s
+      // Liveness Floor, a 250 ms liveness tick and 1 s heartbeats (a floor of
+      // four heartbeats). MemoryStore, so this case shares no store.
+      const floorMs = 4_000;
+      const dashboardDir = process.env.SENTINEL_DASHBOARD_DIR ?? "";
+      const contractText = readFileSync(
+        `${repoRoot}/docs/demo/production-change.md`,
+        "utf8",
+      );
+      const cfg: DriverConfig = {
+        repoRoot,
+        peripheryBin,
+        dashboardDir,
+        store: "memory",
+        clock: { kind: "wall" },
+        heartbeatMs: 1_000,
+        liveness: { activeMs: floorMs, tickMs: 250 },
+        verdictWait: { attempts: 100, intervalMs: 100 },
+      };
+      const session = await Session.start(cfg);
+      try {
+        requireBootstrap(await bootstrap(session, contractText), contract);
+        const valid = await runValidBeat(session);
+        expect(valid.verdict.outcome).toBe("Satisfy");
+        const wrongTarget = await runWrongTargetBeat(session);
+        expect(wrongTarget.verdict.outcome).toBe("Violate");
+        const revoked = await runRevokedBeat(session);
+        expect(revoked.verdict.outcome).toBe("Violate");
+        expect(revoked.approvalVerdict.outcome).toBe("Satisfy");
+        await evaluationSettled(session.base);
+        const earlier = await snapshot(session.base);
+        const { approval } = session.roles;
+        const death = await runUnannouncedDeathBeat(
+          session,
+          {
+            approvalKillable: () => undefined,
+            approvalExited: async () => {
+              // SIGKILL: no final heartbeat, no declaration, nothing announced.
+              approval.proc.kill("SIGKILL");
+              await approval.exited;
+            },
+          },
+          { silentDeadlineMs: 20_000, heardDeadlineMs: 4_000 },
+        );
+        expect(
+          death.silentAfterMs,
+          "the Sources page read the approval silent only after its floor",
+        ).toBeGreaterThan(0);
+        expect(death.verdict.outcome).toBe("Inconclusive");
+        expect(death.verdict.authority).toBe("Provisional");
+        expect(unannouncedDeathMismatches(death, contract, floorMs)).toEqual(
+          [],
+        );
+        expect(death.silentApproval?.maxSilenceMs).toBe(floorMs);
+        expect(death.predecessors, "the effect names no approval").toEqual([]);
+        await evaluationSettled(session.base);
+        const companion = (await snapshot(session.base)).find(
+          revocationOf("change-approval-dead"),
+        );
+        if (companion !== undefined) {
+          expect(companion.outcome).toBe("Inconclusive");
+          expect(
+            inconclusiveReason(await verdictDetail(session.base, companion.id)),
+          ).toBe("PrefixUncertainty");
+        }
+        for (const before of earlier) {
+          const again = await verdictById(session.base, before.id);
+          expect(again.outcome, before.id).toBe(before.outcome);
+          expect(again.authority, before.id).toBe(before.authority);
+          expect(again.revision, before.id).toBe(before.revision);
+        }
+      } finally {
+        await session.close();
       }
     }, 90_000);
 

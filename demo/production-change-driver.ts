@@ -108,6 +108,11 @@ export interface DriverConfig {
    * harness's second store (#555 review N7). Omitted, the inherited value.
    */
   pgDatabase?: string;
+  /**
+   * Periphery's Liveness Floors and liveness tick, in ms (#455). Omitted, the
+   * inherited `SENTINEL_LIVENESS_*` values, or periphery's defaults.
+   */
+  liveness?: { activeMs: number; idleMs?: number; tickMs: number };
 }
 
 /** 0 on the pinned clock; otherwise `SENTINEL_DEMO_HEARTBEAT_MS` (15 s default). */
@@ -197,7 +202,10 @@ function absoluteFrom(root: string, path: string): string {
  */
 export function peripheryEnv(
   base: NodeJS.ProcessEnv,
-  cfg: Pick<DriverConfig, "store" | "dashboardDir" | "clock" | "pgDatabase">,
+  cfg: Pick<
+    DriverConfig,
+    "store" | "dashboardDir" | "clock" | "pgDatabase" | "liveness"
+  >,
   probeLogUrl: string,
   listen: string,
 ): NodeJS.ProcessEnv {
@@ -215,6 +223,13 @@ export function peripheryEnv(
   }
   if (cfg.pgDatabase !== undefined) {
     env.PGDATABASE = cfg.pgDatabase;
+  }
+  if (cfg.liveness !== undefined) {
+    env.SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS = String(cfg.liveness.activeMs);
+    if (cfg.liveness.idleMs !== undefined) {
+      env.SENTINEL_LIVENESS_IDLE_MAX_SILENCE_MS = String(cfg.liveness.idleMs);
+    }
+    env.SENTINEL_LIVENESS_TICK_MS = String(cfg.liveness.tickMs);
   }
   return env;
 }
@@ -1906,6 +1921,253 @@ export async function runStopApprovalBeat(
     approvalRequest,
     reservation,
     approvalSource,
+  };
+}
+
+/**
+ * Opening of the Core's sentence for a required source silent past its
+ * Liveness Floor and last heard before the trigger (ADR-0035's addendum from
+ * #455, reason id `required_source_silent_past_liveness_floor`).
+ */
+export const SILENT_SOURCE_DETAIL =
+  "required source silent past its liveness floor, last heard before the trigger";
+
+/** The unannounced-death beat's action identity (#455). */
+export const UNANNOUNCED_WORKFLOW = "change-approval-dead";
+
+/**
+ * What the silent-source sentence says about one source: its declared
+ * Watermark, the floor that applied and how long it was, or `undefined` when
+ * the sentence does not name the source.
+ */
+export interface SilentSource extends SourceCompleteness {
+  activity: string;
+  /** `undefined` when the sentence reads `liveness=undecidable`. */
+  maxSilenceMs: number | undefined;
+}
+
+/** The silent-source segment naming `source`, parsed. */
+export function silentSourceNamed(
+  prefix: string,
+  source: { application: string; source: string },
+): SilentSource | undefined {
+  const opening = `${SILENT_SOURCE_DETAIL}: `;
+  const sentence = prefix.split("; ").find((part) => part.startsWith(opening));
+  if (sentence === undefined) {
+    return undefined;
+  }
+  const name = `${source.application}/${source.source} `;
+  for (const segment of sentence.slice(opening.length).split(", ")) {
+    if (!segment.startsWith(name)) {
+      continue;
+    }
+    const match =
+      /^sequence_epoch=(\S+) last_emitted=(\S+) complete_through=(\S+) activity=(\S+) (?:max_silence_ms=(\d+)|liveness=undecidable)$/.exec(
+        segment.slice(name.length),
+      );
+    if (match === null) {
+      return undefined;
+    }
+    return {
+      sequenceEpoch: match[1] ?? "",
+      lastEmitted: match[2] ?? "",
+      completeThrough: match[3] ?? "",
+      activity: match[4] ?? "",
+      maxSilenceMs: match[5] === undefined ? undefined : Number(match[5]),
+    };
+  }
+  return undefined;
+}
+
+export interface UnannouncedDeathHooks {
+  /** The approval role is alive, its last epoch closed and delivered. Kill it now, unannounced. */
+  approvalKillable(pid: number): void;
+  /** Resolves once the approval process has exited. */
+  approvalExited(): Promise<void>;
+  /** Called about once a second while `/v1/sources` still reads the approval within bound. */
+  waiting?(elapsedMs: number): void;
+}
+
+export interface UnannouncedDeathBeat extends BeatResult {
+  /** How long after the approval exited `/v1/sources` first read it silent. */
+  silentAfterMs: number;
+  /** What the Verdict's silent-source sentence says about the approval source. */
+  silentApproval: SilentSource | undefined;
+}
+
+/**
+ * Waits until `GET /v1/sources` shows a newer completeness signal from
+ * `source` than it showed when this was called: one heartbeat. Polls every
+ * `intervalMs` until `deadlineMs`.
+ *
+ * The unannounced-death beat calls this before the kill, so the approval has
+ * spoken after beat 2's effect and keeps covering it once it is dead
+ * (ADR-0035's addendum from #455): otherwise a liveness tick may rightly turn
+ * beat 2's presumed Violate Inconclusive.
+ */
+export async function waitForSourceHeard(
+  base: string,
+  source: { application: string; source: string },
+  options: { deadlineMs: number; intervalMs?: number },
+): Promise<void> {
+  const observed = async (): Promise<string | undefined> =>
+    (await sourceLiveness(base)).find(
+      (candidate) =>
+        candidate.application === source.application &&
+        candidate.source === source.source,
+    )?.observedAt;
+  const before = await observed();
+  const started = Date.now();
+  const intervalMs = options.intervalMs ?? 100;
+  for (;;) {
+    await delay(intervalMs);
+    const now = await observed();
+    if (now !== undefined && now !== before) {
+      return;
+    }
+    if (Date.now() - started >= options.deadlineMs) {
+      throw new DriverError(
+        `${source.application}/${source.source} sent no completeness heartbeat within ${String(options.deadlineMs)} ms; --unannounced needs SENTINEL_DEMO_HEARTBEAT_MS on`,
+      );
+    }
+  }
+}
+
+/**
+ * Waits until `GET /v1/sources` reads `source` silent, polling every
+ * `intervalMs` until `deadlineMs`. Returns how long it took.
+ */
+export async function waitForSourceSilent(
+  base: string,
+  source: { application: string; source: string },
+  options: {
+    deadlineMs: number;
+    intervalMs?: number;
+    waiting?: (elapsedMs: number) => void;
+  },
+): Promise<number> {
+  const started = Date.now();
+  const intervalMs = options.intervalMs ?? 250;
+  let announced = 0;
+  for (;;) {
+    const rows = await sourceLiveness(base);
+    const row = rows.find(
+      (candidate) =>
+        candidate.application === source.application &&
+        candidate.source === source.source,
+    );
+    const elapsed = Date.now() - started;
+    if (row?.liveness === "silent") {
+      return elapsed;
+    }
+    if (elapsed >= options.deadlineMs) {
+      throw new DriverError(
+        `${source.application}/${source.source} still reads ${String(row?.liveness ?? "unlisted")} on /v1/sources ${String(elapsed)} ms after it stopped; is SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS set for the demo?`,
+      );
+    }
+    if (elapsed - announced >= 1_000) {
+      announced = elapsed;
+      options.waiting?.(elapsed);
+    }
+    await delay(intervalMs);
+  }
+}
+
+/**
+ * Unannounced source death (#455), the opt-in variant of beat 4. The approval
+ * role is alive: its last epoch, from the wrong-target beat, is delivered and
+ * closed, and its heartbeats restate it. The driver waits for one heartbeat
+ * after beat 2, so the approval keeps covering beat 2's effect. It is then
+ * killed with SIGKILL, so no
+ * declaration announces the death. The driver waits until `/v1/sources` reads
+ * the approval source silent past its Liveness Floor; only then does the
+ * executor declare its new epoch and ask the approval role, which fails at
+ * once, and deliver an effect with no approval reference, on a new action
+ * identity. The approval source is covered (it delivered and closed) but was
+ * last heard before the effect, so its closed Watermark no longer covers it:
+ * Inconclusive, reason PrefixUncertainty, the Verdict naming the approval
+ * source under the frozen silent-source sentence. Without #455 the same
+ * evidence settled ADR-0033's watermark-anchored Violate. Not timed (#474):
+ * its latency is the Liveness Floor the presenter configured, by design.
+ */
+export async function runUnannouncedDeathBeat(
+  s: BeatSession,
+  hooks: UnannouncedDeathHooks,
+  options: { silentDeadlineMs: number; heardDeadlineMs: number },
+): Promise<UnannouncedDeathBeat> {
+  const contract = loadContract(s.cfg.repoRoot);
+  const { approval, executor } = s.roles;
+  // One more heartbeat after the revoked beat: the approval's close preceded
+  // that effect. Its signal must cover the latest trigger before it dies,
+  // so the liveness tick preserves every earlier CAT-1 Verdict.
+  await waitForSourceHeard(s.base, contract.sources.approval, {
+    deadlineMs: options.heardDeadlineMs,
+  });
+  hooks.approvalKillable(approval.pid);
+  await hooks.approvalExited();
+  const silentAfterMs = await waitForSourceSilent(
+    s.base,
+    contract.sources.approval,
+    {
+      deadlineMs: options.silentDeadlineMs,
+      ...(hooks.waiting === undefined ? {} : { waiting: hooks.waiting }),
+    },
+  );
+  // The executor declares its new epoch and asks the approval role, which is
+  // gone: the request fails at once. Declaring first, as the stop beat does, moves
+  // the executor's Evidence Window to the new epoch before its effect
+  // arrives, so no earlier beat's Verdict is re-evaluated by the effect.
+  const approvalRequest = await ask(executor, {
+    cmd: "request-approval",
+    ...action(UNANNOUNCED_WORKFLOW),
+  });
+  if (approvalRequest.ok !== false || approvalRequest.approval !== undefined) {
+    throw new DriverError(
+      `the approval request succeeded after the approval process was killed: ${shownReply(approvalRequest)}`,
+    );
+  }
+  const opened = onePerPost(postsOf(approvalRequest));
+  requireOpened(opened, [[200]]);
+  const executed = await askOk(executor, {
+    cmd: "execute-unapproved",
+    ...action(UNANNOUNCED_WORKFLOW),
+  });
+  const closes = onePerPost(postsOf(executed));
+  requireClosed(closes);
+  const verdict = await waitForVerdict(
+    s.base,
+    specificationMatch(contract, UNANNOUNCED_WORKFLOW),
+    (item) => item.outcome === "Inconclusive",
+    s.cfg.verdictWait,
+  );
+  const detail = await verdictDetail(s.base, verdict.id);
+  const reason = record(detail.assurance).inconclusive_reason;
+  const effectEventId = String(executed.eventId);
+  const edge = await causalEdge(s.base, effectEventId);
+  const prefix = prefixUncertainty(detail);
+  const silentApproval =
+    prefix === undefined
+      ? undefined
+      : silentSourceNamed(prefix, contract.sources.approval);
+  const notes = [
+    `The approval process was killed with no declaration. /v1/sources read it silent ${String(Math.round(silentAfterMs / 100) / 10)} s later; only then did the executor ask it, fail (${String(approvalRequest.error ?? "no error text")}), and deliver its effect with no approval reference.`,
+    ...(typeof reason === "string" ? [`Inconclusive reason: ${reason}.`] : []),
+    prefix === undefined
+      ? "The Verdict carries no PrefixUncertainty detail."
+      : `Verdict page, Assurance Envelope, Uncertainty: "${prefix}". The approval source's Watermark, health and tier rows are still recorded: they are true of what Sentinel received.`,
+    `Sources page (${s.base}/sources): the approval source reads silent.`,
+  ];
+  return {
+    verdict,
+    detail,
+    url: verdictUrl(s, verdict),
+    notes,
+    opened,
+    closes,
+    effectEventId,
+    ...edge,
+    silentAfterMs,
+    silentApproval,
   };
 }
 

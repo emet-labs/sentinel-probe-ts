@@ -18,6 +18,13 @@
  * four beats' outcomes (and CAT-2's, #469), the causal edges, the end-of-run re-reads and one
  * heartbeat interval with no revision moved, and exits 1 on any mismatch.
  *
+ * `--unannounced` (#455) replaces beat 4 with an unannounced source death:
+ * the approval role is killed with no declaration, the driver waits until
+ * the Sources page reads it silent past its Liveness Floor, and only then does
+ * the executor act. Unless already set, it shortens the floor to 20 s, the
+ * heartbeat to 5 s and the liveness tick to 1 s, and says so on screen. It
+ * needs the wall clock and heartbeats on, and is not timed.
+ *
  * `SENTINEL_DEMO_TIMING=1` with `--unattended` (#474) appends one
  * `verdict-timing-v1` line per beat to `SENTINEL_DEMO_TIMING_OUT` and prints
  * only that path: no figure is ever printed here. A discarded run is never
@@ -55,11 +62,15 @@ import {
   roleStatus,
   runRevokedBeat,
   runStopApprovalBeat,
+  runUnannouncedDeathBeat,
   runValidBeat,
   runWrongTargetBeat,
   inconclusiveReason,
   record,
+  SILENT_SOURCE_DETAIL,
+  silentSourceNamed,
   sourceLiveness,
+  snapshot,
   splitListen,
   traceEvents,
   undeliveredWatermark,
@@ -72,8 +83,10 @@ import {
   type SourceCompleteness,
   type SourceLiveness,
   type TimingHook,
+  type UnannouncedDeathBeat,
   type VerdictItem,
 } from "./production-change-driver";
+import { evaluationSettled } from "./evaluation-queue";
 import { demoEventSink, type DemoEventSink } from "./demo-events";
 import {
   DemoHookRefused,
@@ -82,6 +95,7 @@ import {
   demoHooksFromEnv,
   heartbeatLine,
   pinnedSkipLine,
+  unannouncedNarration,
   wallOnlyChecks,
   type DemoHooks,
 } from "./demo-hooks";
@@ -95,7 +109,7 @@ import {
 } from "./verdict-timing";
 
 export const ADR_0019_DISCLAIMER =
-  "Self-hosted bootstrap demo. Per the ADR-0019 addendum it is a pre-M0 legibility artifact. It meets none of ADR-0019's Exit criteria, and it is not a design partner's first trustworthy Verdict. Detect-only, Shadow: no enforcement (#26), no unannounced source death. The revocation check convicts a revoked approval and never certifies an unrevoked one (#334, #469). docs/adr/0019-design-partner-led-tracer-bullet.md#addendum-2026-09-17-from-256";
+  "Self-hosted bootstrap demo. Per the ADR-0019 addendum it is a pre-M0 legibility artifact. It meets none of ADR-0019's Exit criteria, and it is not a design partner's first trustworthy Verdict. Detect-only, Shadow: no enforcement (#26). The revocation check convicts a revoked approval and never certifies an unrevoked one (#334, #469); an unannounced source death is available under --unannounced (#455). docs/adr/0019-design-partner-led-tracer-bullet.md#addendum-2026-09-17-from-256";
 
 /** Waits for Enter. Lines typed before a prompt are discarded. */
 export interface EnterGate {
@@ -265,6 +279,73 @@ export function stopApprovalMismatches(
 }
 
 /**
+ * The `--unannounced` beat 4 (#455) must be Inconclusive for the silent-source
+ * reason: the Verdict's PrefixUncertainty detail names the approval source
+ * under the frozen sentence, with the configured Liveness Floor.
+ */
+export function unannouncedDeathMismatches(
+  beat: Pick<UnannouncedDeathBeat, "verdict" | "detail">,
+  contract: Pick<Contract, "sources">,
+  floorMs: number,
+): string[] {
+  const mismatches: string[] = [];
+  const assurance = record(beat.detail.assurance ?? {});
+  if (beat.verdict.outcome !== "Inconclusive") {
+    mismatches.push(
+      `beat 4 (unannounced) is ${beat.verdict.outcome}, not Inconclusive`,
+    );
+  }
+  if (assurance.inconclusive_reason !== "PrefixUncertainty") {
+    mismatches.push(
+      `beat 4 (unannounced) Inconclusive reason is ${String(assurance.inconclusive_reason)}, not PrefixUncertainty`,
+    );
+  }
+  const prefix = prefixUncertainty(beat.detail) ?? "";
+  if (!prefix.startsWith(`${SILENT_SOURCE_DETAIL}: `)) {
+    mismatches.push(
+      `beat 4 (unannounced) uncertainty does not open with the silent-source sentence: ${JSON.stringify(prefix)}`,
+    );
+  }
+  const named = silentSourceNamed(prefix, contract.sources.approval);
+  if (named === undefined) {
+    mismatches.push(
+      `beat 4 (unannounced) does not name ${contract.sources.approval.application}/${contract.sources.approval.source} as silent: ${JSON.stringify(prefix)}`,
+    );
+  } else if (named.maxSilenceMs !== floorMs) {
+    mismatches.push(
+      `beat 4 (unannounced) names a ${String(named.maxSilenceMs)} ms floor, not the configured ${String(floorMs)} ms`,
+    );
+  }
+  return mismatches;
+}
+
+/** The environment `--unannounced` fills in when the presenter left it unset (#455). */
+export const UNANNOUNCED_DEFAULTS = {
+  SENTINEL_DEMO_HEARTBEAT_MS: "5000",
+  SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS: "20000",
+  SENTINEL_LIVENESS_TICK_MS: "1000",
+} as const;
+
+/**
+ * Applies {@link UNANNOUNCED_DEFAULTS} to `env` where unset or empty, and
+ * returns the active Liveness Floor in ms that periphery will apply.
+ */
+export function applyUnannouncedDefaults(env: NodeJS.ProcessEnv): number {
+  for (const [name, value] of Object.entries(UNANNOUNCED_DEFAULTS)) {
+    if (env[name] === undefined || env[name] === "") {
+      env[name] = value;
+    }
+  }
+  const floor = Number(env.SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS);
+  if (!Number.isSafeInteger(floor) || floor <= 0) {
+    throw new DriverError(
+      `SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS must be a positive whole number of milliseconds, got ${String(env.SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS)}`,
+    );
+  }
+  return floor;
+}
+
+/**
  * AC2 for beats 1 and 2: the effect names exactly one predecessor, that
  * Event exists in `/v1/traces` with the approval kind from the approval
  * source, and it is the id the approval role itself last delivered.
@@ -421,14 +502,22 @@ export function createShutdown(
 interface Options {
   store: "postgres" | "memory";
   unattended: boolean;
+  /** Beat 4 is an unannounced source death (#455). */
+  unannounced: boolean;
 }
 
 function parseOptions(argv: string[]): Options | "help" {
-  const options: Options = { store: "postgres", unattended: false };
+  const options: Options = {
+    store: "postgres",
+    unattended: false,
+    unannounced: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--unattended") {
       options.unattended = true;
+    } else if (arg === "--unannounced") {
+      options.unannounced = true;
     } else if (arg === "--store") {
       const value = argv[index + 1];
       if (value !== "postgres" && value !== "memory") {
@@ -573,6 +662,20 @@ async function run(
   if (timing !== undefined) {
     assertWritable(timing.out);
   }
+  let floorMs: number | undefined;
+  if (options.unannounced) {
+    if (hooks.clock.kind === "pinned") {
+      throw new DriverError(
+        "--unannounced needs periphery's own clock: a pinned Observation Time never advances, so no source ever goes silent",
+      );
+    }
+    if (timing !== undefined) {
+      throw new DriverError(
+        "--unannounced is not timed: its delay is the configured Liveness Floor (unset SENTINEL_DEMO_TIMING)",
+      );
+    }
+    floorMs = applyUnannouncedDefaults(process.env);
+  }
   await assertPortFree(host, port);
   const peripheryBin = resolvePeripheryBin(process.env, REPO_ROOT);
   if (!existsSync(peripheryBin)) {
@@ -595,6 +698,11 @@ async function run(
   );
 
   const heartbeatMs = resolveHeartbeatMs({ clock: hooks.clock });
+  if (floorMs !== undefined && heartbeatMs === 0) {
+    throw new DriverError(
+      "--unannounced needs heartbeats on: with SENTINEL_DEMO_HEARTBEAT_MS=0 a live role would read silent too",
+    );
+  }
   if (timing !== undefined) {
     const out = timing.out;
     timingRun = {
@@ -656,6 +764,16 @@ async function run(
     say(`  ${pinnedSkipLine("after-bootstrap-liveness")}`);
   }
   say(heartbeatLine(hooks, heartbeatMs));
+  if (floorMs !== undefined) {
+    say(
+      `  --unannounced: the Liveness Floor is ${String(floorMs / 1_000)} s and the liveness tick ${String(process.env.SENTINEL_LIVENESS_TICK_MS)} ms, configured short for this demo (the default floor is 60 s). Say so on screen.`,
+    );
+    if (floorMs < 3 * heartbeatMs) {
+      say(
+        `  Note: a floor under three heartbeats (${String(heartbeatMs / 1_000)} s each) can read a live role silent between heartbeats.`,
+      );
+    }
+  }
   say(
     "  Each role owns its Event ids, Sequence Epochs and completeness; the driver only sends each role a command and reads what the role reports.",
   );
@@ -750,6 +868,17 @@ async function run(
     "beat 2 is Provisional",
     wrongTarget.verdict.authority === "Provisional",
   );
+  const wrongRevocation = await optionalRevocationVerdict(
+    s.base,
+    contract,
+    "change-wrong-target",
+  );
+  expect(
+    "beat 2's CAT-2 is absent or Inconclusive (PrefixUncertainty), never Satisfy",
+    wrongRevocation === undefined ||
+      (wrongRevocation.verdict.outcome === "Inconclusive" &&
+        wrongRevocation.reason === "PrefixUncertainty"),
+  );
   emitBeat(events, 2, wrongTarget);
   say();
 
@@ -774,70 +903,139 @@ async function run(
   emitBeat(events, 3, revoked);
   say();
 
-  say("Beat 4 of 4: stop the approval service (crash before flush).");
-  say(stopApprovalNarration(hooks));
-  await pause("Press Enter to run beat 4", 4);
   const { approval } = s.roles;
-  const stopBeat = await runStopApprovalBeat(
-    s,
-    {
-      approvalDeclared: (pid, declared) => {
-        events.emit({ event: "approval-declared", pid });
-        say(
-          `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
-        );
-        if (gate !== undefined) {
-          say(`  In a second terminal: kill -9 ${String(pid)}`);
+  const approvalExited = async (): Promise<void> => {
+    if (gate === undefined) {
+      approval.proc.kill("SIGKILL");
+      await approval.exited;
+      events.emit({ event: "approval-exited", pid: approval.pid });
+      return;
+    }
+    await Promise.race([
+      approval.exited,
+      gate.wait().then(async () => {
+        approval.proc.kill("SIGKILL");
+        await approval.exited;
+      }),
+    ]);
+    gate.cancel();
+    say(`  pid ${String(approval.pid)} has exited.`);
+    events.emit({ event: "approval-exited", pid: approval.pid });
+  };
+  let stopBeat: BeatResult;
+  if (floorMs !== undefined) {
+    const floor = floorMs;
+    say(
+      "Beat 4 of 4: stop the approval service without a word (unannounced source death, #455).",
+    );
+    say(unannouncedNarration(floor, heartbeatMs));
+    await pause("Press Enter to run beat 4", 4);
+    say(
+      "  Waiting for one more approval heartbeat, so it has spoken after beat 3...",
+    );
+    const tickMs = Number(process.env.SENTINEL_LIVENESS_TICK_MS ?? "5000");
+    let lastProgress = 0;
+    const deathBeat = await runUnannouncedDeathBeat(
+      s,
+      {
+        approvalKillable: (pid) => {
           say(
-            `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+            `  The approval service (pid ${String(pid)}) is alive and its last epoch is closed.`,
           );
-        }
+          if (gate !== undefined) {
+            say(`  In a second terminal: kill -9 ${String(pid)}`);
+            say(
+              `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+            );
+          }
+        },
+        approvalExited,
+        waiting: (elapsedMs) => {
+          const seconds = Math.floor(elapsedMs / 5_000) * 5;
+          if (seconds > lastProgress) {
+            lastProgress = seconds;
+            say(
+              `  ${String(seconds)} s: the Sources page still reads the approval within its ${String(floor / 1_000)} s floor...`,
+            );
+          }
+        },
       },
-      approvalExited: async () => {
-        if (gate === undefined) {
-          approval.proc.kill("SIGKILL");
-          await approval.exited;
-          events.emit({ event: "approval-exited", pid: approval.pid });
-          return;
-        }
-        await Promise.race([
-          approval.exited,
-          gate.wait().then(async () => {
-            approval.proc.kill("SIGKILL");
-            await approval.exited;
-          }),
-        ]);
-        gate.cancel();
-        say(`  pid ${String(approval.pid)} has exited.`);
-        events.emit({ event: "approval-exited", pid: approval.pid });
+      {
+        silentDeadlineMs: floor + heartbeatMs + 3 * tickMs + 15_000,
+        heardDeadlineMs: 2 * heartbeatMs + 2_000,
       },
-    },
-    timingHook,
-  );
-  printBeat(stopBeat);
-  say(
-    `  The executor's request failed: ${String(stopBeat.approvalRequest.error ?? "(no error text)")}`,
-  );
-  for (const mismatch of stopApprovalMismatches(stopBeat, contract)) {
-    expect(mismatch, false);
+    );
+    printBeat(deathBeat);
+    for (const mismatch of unannouncedDeathMismatches(
+      deathBeat,
+      contract,
+      floor,
+    )) {
+      expect(mismatch, false);
+    }
+    expect(
+      "beat 4 (unannounced) is Provisional",
+      deathBeat.verdict.authority === "Provisional",
+    );
+    stopBeat = deathBeat;
+  } else {
+    say("Beat 4 of 4: stop the approval service (crash before flush).");
+    say(stopApprovalNarration(hooks));
+    await pause("Press Enter to run beat 4", 4);
+    const crashBeat = await runStopApprovalBeat(
+      s,
+      {
+        approvalDeclared: (pid, declared) => {
+          events.emit({ event: "approval-declared", pid });
+          say(
+            `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
+          );
+          if (gate !== undefined) {
+            say(`  In a second terminal: kill -9 ${String(pid)}`);
+            say(
+              `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+            );
+          }
+        },
+        approvalExited,
+      },
+      timingHook,
+    );
+    printBeat(crashBeat);
+    say(
+      `  The executor's request failed: ${String(crashBeat.approvalRequest.error ?? "(no error text)")}`,
+    );
+    for (const mismatch of stopApprovalMismatches(crashBeat, contract)) {
+      expect(mismatch, false);
+    }
+    expect(
+      `the approval role refused ${String(crashBeat.approvalRefusedPosts)} completeness post(s) before it was killed`,
+      crashBeat.approvalRefusedPosts === 0,
+    );
+    expect(
+      "beat 4 is Provisional",
+      crashBeat.verdict.authority === "Provisional",
+    );
+    stopBeat = crashBeat;
   }
-  expect(
-    `the approval role refused ${String(stopBeat.approvalRefusedPosts)} completeness post(s) before it was killed`,
-    stopBeat.approvalRefusedPosts === 0,
-  );
-  expect("beat 4 is Provisional", stopBeat.verdict.authority === "Provisional");
-  const stopRevocation = await revocationVerdict(
-    s.base,
-    contract,
-    "change-approval-silent",
-  );
+  const stopRevocation =
+    floorMs === undefined
+      ? await revocationVerdict(s.base, contract, "change-approval-silent")
+      : await optionalRevocationVerdict(
+          s.base,
+          contract,
+          "change-approval-dead",
+        );
   say(
-    `  CAT-2 ${contract.revocation.specification_id}: ${stopRevocation.verdict.outcome}, ${stopRevocation.verdict.authority}. The revocation source is the approval service, and it is silent.`,
+    stopRevocation === undefined
+      ? "  CAT-2: NoObligation (no approval opened this Binding); no Verdict is stored."
+      : `  CAT-2 ${contract.revocation.specification_id}: ${stopRevocation.verdict.outcome}, ${stopRevocation.verdict.authority}.`,
   );
   expect(
-    "beat 4's CAT-2 is Inconclusive (PrefixUncertainty), never Satisfy",
-    stopRevocation.verdict.outcome === "Inconclusive" &&
-      stopRevocation.reason === "PrefixUncertainty",
+    "beat 4's CAT-2 is absent or Inconclusive (PrefixUncertainty), never Satisfy",
+    stopRevocation === undefined ||
+      (stopRevocation.verdict.outcome === "Inconclusive" &&
+        stopRevocation.reason === "PrefixUncertainty"),
   );
   emitBeat(events, 4, stopBeat);
   say();
@@ -852,7 +1050,22 @@ async function run(
     ["valid (CAT-2)", validRevocation.verdict],
     ["revoked (CAT-2)", revoked.verdict],
     ["revoked (CAT-1)", revoked.approvalVerdict],
-    ["stop approval (CAT-2)", stopRevocation.verdict],
+    ...(wrongRevocation === undefined
+      ? []
+      : [
+          ["wrong target (CAT-2)", wrongRevocation.verdict] as [
+            string,
+            VerdictItem,
+          ],
+        ]),
+    ...(stopRevocation === undefined
+      ? []
+      : [
+          ["stop approval (CAT-2)", stopRevocation.verdict] as [
+            string,
+            VerdictItem,
+          ],
+        ]),
   ];
   for (const [name, verdict] of revocations) {
     const again = await verdictById(s.base, verdict.id);
@@ -862,6 +1075,14 @@ async function run(
     expect(
       `${name} keeps its outcome on re-read`,
       again.outcome === verdict.outcome,
+    );
+    expect(
+      `${name} keeps its revision on re-read`,
+      again.revision === verdict.revision,
+    );
+    expect(
+      `${name} keeps its authority on re-read`,
+      again.authority === verdict.authority,
     );
   }
   for (const [name, beat] of beats) {
@@ -914,14 +1135,23 @@ async function run(
     say(
       `Heartbeat check: waiting ${String((heartbeatMs + 2_000) / 1_000)} s for at least one heartbeat from each live role...`,
     );
+    const allVerdicts: Array<[string, VerdictItem]> = [
+      ...beats.map(([name, beat]): [string, VerdictItem] => [
+        name,
+        beat.verdict,
+      ]),
+      ...revocations,
+    ];
+    await evaluationSettled(s.base);
     const before = await sourceLiveness(s.base);
     const reread = await Promise.all(
-      beats.map(async ([, beat]) => verdictById(s.base, beat.verdict.id)),
+      allVerdicts.map(async ([, verdict]) => verdictById(s.base, verdict.id)),
     );
     await delay(heartbeatMs + 2_000);
+    await evaluationSettled(s.base);
     const after = await sourceLiveness(s.base);
     const verdicts = await Promise.all(
-      beats.map(async ([name], index) => {
+      allVerdicts.map(async ([name], index) => {
         const was = reread[index];
         if (was === undefined) {
           throw new DriverError(`no re-read for ${name}`);
@@ -993,6 +1223,27 @@ async function revocationVerdict(
   };
 }
 
+/** A settled read, without waiting for a CAT-2 Verdict when no interval opened. */
+async function optionalRevocationVerdict(
+  base: string,
+  contract: Contract,
+  workflow: string,
+): Promise<Awaited<ReturnType<typeof revocationVerdict>> | undefined> {
+  await evaluationSettled(base);
+  const verdict = (await snapshot(base)).find(
+    (item) =>
+      item.specification_id === contract.revocation.specification_id &&
+      item.binding.includes(`workflow=${workflow}`),
+  );
+  if (verdict === undefined) return undefined;
+  const detail = await verdictDetail(base, verdict.id);
+  return {
+    verdict,
+    prefix: prefixUncertainty(detail),
+    reason: inconclusiveReason(detail),
+  };
+}
+
 /**
  * Beat 3's causal chain: the effect names exactly the revocation, the
  * revocation names exactly the approval, and both come from the approval
@@ -1042,7 +1293,7 @@ async function main(argv: string[]): Promise<void> {
   const parsed = parseOptions(argv);
   if (parsed === "help") {
     say(
-      "usage: production-change-demo.ts [--store postgres|memory] [--unattended]",
+      "usage: production-change-demo.ts [--store postgres|memory] [--unattended] [--unannounced]",
     );
     return;
   }

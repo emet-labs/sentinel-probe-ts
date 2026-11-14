@@ -17,6 +17,9 @@ import {
   signalExitCode,
   sourceMismatches,
   stopApprovalMismatches,
+  unannouncedDeathMismatches,
+  applyUnannouncedDefaults,
+  UNANNOUNCED_DEFAULTS,
 } from "../../demo/production-change-demo";
 import {
   DriverError,
@@ -37,6 +40,8 @@ import {
   reviewBody,
   roleArgs,
   roleEnv,
+  SILENT_SOURCE_DETAIL,
+  silentSourceNamed,
   runStopApprovalBeat,
   runValidBeat,
   runWrongTargetBeat,
@@ -137,6 +142,63 @@ describe("peripheryEnv", () => {
     ).toBe("sentinel_timing");
     expect(peripheryEnv(base, wall, "u", "l").PGDATABASE).toBe("postgres");
     expect(base.PGDATABASE).toBe("postgres");
+  });
+
+  it("passes cfg.liveness to periphery, and leaves inherited floors alone otherwise (#455)", () => {
+    const wall = { ...cfg, clock: { kind: "wall" as const } };
+    const base = { SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS: "60000" };
+    const env = peripheryEnv(
+      base,
+      { ...wall, liveness: { activeMs: 4_000, tickMs: 250 } },
+      "u",
+      "l",
+    );
+    expect(env.SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS).toBe("4000");
+    expect(env.SENTINEL_LIVENESS_TICK_MS).toBe("250");
+    expect("SENTINEL_LIVENESS_IDLE_MAX_SILENCE_MS" in env).toBe(false);
+    expect(
+      peripheryEnv(base, wall, "u", "l")
+        .SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS,
+    ).toBe("60000");
+  });
+});
+
+describe("silentSourceNamed (#455)", () => {
+  const approval = {
+    application: "production-approval",
+    source: "production-change-demo",
+  };
+  const segment =
+    "production-approval/production-change-demo sequence_epoch=1731000000000 last_emitted=2 complete_through=2 activity=active max_silence_ms=20000";
+
+  it("reads the approval source's segment past other sources and a folded barrier sentence", () => {
+    expect(
+      silentSourceNamed(
+        `${SILENT_SOURCE_DETAIL}: app/other sequence_epoch=1 last_emitted=1 complete_through=1 activity=idle max_silence_ms=900000, ${segment}; activation barrier is not cleared for: x`,
+        approval,
+      ),
+    ).toEqual({
+      sequenceEpoch: "1731000000000",
+      lastEmitted: "2",
+      completeThrough: "2",
+      activity: "active",
+      maxSilenceMs: 20000,
+    });
+  });
+
+  it("reads an undecidable source, and nothing from another sentence", () => {
+    expect(
+      silentSourceNamed(
+        `${SILENT_SOURCE_DETAIL}: production-approval/production-change-demo sequence_epoch=1 last_emitted=none complete_through=none activity=active liveness=undecidable`,
+        approval,
+      )?.maxSilenceMs,
+    ).toBeUndefined();
+    expect(
+      silentSourceNamed(
+        `G1 a required source supplied no Event; ${segment}`,
+        approval,
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -1656,5 +1718,66 @@ describe("shutdown", () => {
     await Promise.all([first, second]);
     expect(closes).toBe(1);
     expect(exits).toEqual([130, 130]);
+  });
+});
+
+describe("--unannounced (#455)", () => {
+  const contract = loadContract(REPO_ROOT);
+  const approval = contract.sources.approval;
+  const beat = (
+    outcome: string,
+    detail: string,
+    reason = "PrefixUncertainty",
+  ) => ({
+    verdict: {
+      id: "spec:v1:x",
+      outcome,
+      authority: "Provisional",
+      revision: "1",
+      specification_id: contract.specification_id,
+      binding: "workflow=change-approval-dead",
+    },
+    detail: {
+      assurance: {
+        inconclusive_reason: reason,
+        uncertainty: [{ reason: "PrefixUncertainty", detail }],
+      },
+    },
+  });
+  const named = `${SILENT_SOURCE_DETAIL}: ${approval.application}/${approval.source} sequence_epoch=9 last_emitted=2 complete_through=2 activity=active max_silence_ms=20000`;
+
+  it("accepts the silent-source Inconclusive with the configured floor", () => {
+    expect(
+      unannouncedDeathMismatches(beat("Inconclusive", named), contract, 20_000),
+    ).toEqual([]);
+  });
+
+  it("names a Violate, another sentence, and another floor", () => {
+    expect(
+      unannouncedDeathMismatches(beat("Violate", named), contract, 20_000),
+    ).toEqual([expect.stringContaining("is Violate, not Inconclusive")]);
+    const other = unannouncedDeathMismatches(
+      beat("Inconclusive", "G1 a required source supplied no Event"),
+      contract,
+      20_000,
+    );
+    expect(other).toHaveLength(2);
+    expect(
+      unannouncedDeathMismatches(beat("Inconclusive", named), contract, 60_000),
+    ).toEqual([expect.stringContaining("not the configured 60000 ms")]);
+  });
+
+  it("fills only what the presenter left unset, and refuses a nonsense floor", () => {
+    const env: NodeJS.ProcessEnv = { SENTINEL_DEMO_HEARTBEAT_MS: "3000" };
+    expect(applyUnannouncedDefaults(env)).toBe(20_000);
+    expect(env.SENTINEL_DEMO_HEARTBEAT_MS).toBe("3000");
+    expect(env.SENTINEL_LIVENESS_TICK_MS).toBe(
+      UNANNOUNCED_DEFAULTS.SENTINEL_LIVENESS_TICK_MS,
+    );
+    expect(() =>
+      applyUnannouncedDefaults({
+        SENTINEL_LIVENESS_ACTIVE_MAX_SILENCE_MS: "20s",
+      }),
+    ).toThrow(DriverError);
   });
 });

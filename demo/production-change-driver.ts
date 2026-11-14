@@ -586,7 +586,12 @@ export interface Running {
   base: string;
 }
 
-/** Starts periphery; ready means `GET /healthz` answers 200. */
+/**
+ * Starts periphery; ready means `GET /readyz` answers 200. The process listens
+ * before final-state reconstruction and answers evidence, Promote and
+ * evaluate routes 503 `reconstructing` until it completes (#453), so
+ * `/healthz` alone is not ready.
+ */
 export async function startPeriphery(
   cfg: DriverConfig,
   probeLogUrl: string,
@@ -620,7 +625,7 @@ export async function startPeriphery(
       );
     }
     try {
-      const response = await fetch(`${base}/healthz`);
+      const response = await fetch(`${base}/readyz`);
       await response.text();
       if (response.status === 200) {
         return { proc, base };
@@ -631,7 +636,9 @@ export async function startPeriphery(
     await delay(100);
   }
   proc.kill("SIGKILL");
-  throw new DriverError(`sentinel-periphery did not listen\n${logs.join("")}`);
+  throw new DriverError(
+    `sentinel-periphery did not become ready\n${logs.join("")}`,
+  );
 }
 
 /** SIGTERM, then SIGKILL after one second. Resolves once the process exited. */

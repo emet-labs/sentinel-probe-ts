@@ -15,6 +15,14 @@
  * causal predecessor. No command carries an id, a sequence, an epoch or a
  * counter.
  *
+ * Revocation (#469): after `revocable-next`, the next approval reserves a
+ * second slot in its Sequence Epoch, so the approval and its revocation share
+ * that epoch (the served Evidence Window reads each source's latest epoch
+ * only; ADR-0008 addendum). `revoke` delivers the revocation into that slot,
+ * naming the approval. `POST /v1/approvals/status` answers the latest
+ * delivered approval-state Event for an identity and emits nothing; the
+ * executor's `confirm-approval` names whatever it answers.
+ *
  * With `SENTINEL_DEMO_TIMING=1` (#474) the executor also stamps its own
  * monotonic clock around each `execute` and `execute-unapproved` export and
  * its closing completeness signal, and reads `GET /v1/verdicts` before the
@@ -121,6 +129,7 @@ interface Contract {
   approval_kind: string;
   effect_kind: string;
   grant_kind: string;
+  revocation_kind: string;
   decision_attribute: string;
   decision_granted: string;
   sources: Record<Role, { application: string }>;
@@ -137,6 +146,7 @@ function readContract(value: unknown): Contract {
     approval_kind: requiredText(row, "approval_kind"),
     effect_kind: requiredText(row, "effect_kind"),
     grant_kind: requiredText(row, "grant_kind"),
+    revocation_kind: requiredText(row, "revocation_kind"),
     decision_attribute: requiredText(row, "decision_attribute"),
     decision_granted: requiredText(row, "decision_granted"),
     sources: {
@@ -236,6 +246,18 @@ interface Held {
   posts: number[];
 }
 
+/** A declared revocation slot: reserved with its approval, not yet filled (#469). */
+interface RevocationSlot {
+  slot: Slot;
+  approvalEventId: string;
+}
+
+/** The latest approval-state Event the approval role delivered for an identity. */
+interface ApprovalState {
+  eventId: string;
+  state: "granted" | "revoked";
+}
+
 /** Timing mode: the effect export's stamps (#474). */
 interface EmitStamps {
   t_emit?: bigint;
@@ -310,10 +332,14 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   let inFlight = 0;
   let builtFilterEpoch = 0n;
   let lastDelivered: { event: PlannedEvent } | undefined;
-  let nextMode: "normal" | "hold" | "stall" = "normal";
+  let nextMode: "normal" | "hold" | "stall" | "revocable" = "normal";
   let held: Held | undefined;
   let stalled: Stalled | undefined;
   const reservations = new Map<string, Reservation>();
+  /** Per action identity: the declared, unfilled revocation slot (#469). */
+  const revocationSlots = new Map<string, RevocationSlot>();
+  /** Per action identity: the latest delivered approval-state Event (#469). */
+  const approvalStates = new Map<string, ApprovalState>();
   const approvalRequests = new Set<AbortController>();
   let deliveryLock: Promise<unknown> = Promise.resolve();
   /**
@@ -798,6 +824,18 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
         sequenceNumber: held.slot.sequence.toString(),
       };
     }
+    if (revocationSlots.size > 0) {
+      reply.revocationSlots = Object.fromEntries(
+        [...revocationSlots].map(([identity, reserved]) => [
+          identity,
+          {
+            sequenceEpoch: reserved.slot.epoch.toString(),
+            sequenceNumber: reserved.slot.sequence.toString(),
+            approval: reserved.approvalEventId,
+          },
+        ]),
+      );
+    }
     if (reservations.size > 0) {
       reply.reservations = Object.fromEntries(
         [...reservations].map(([workflow, reservation]) => [
@@ -826,20 +864,101 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     });
   }
 
+  /**
+   * Delivers one approval and closes. `revocable` reserves the next slot of
+   * the same Sequence Epoch for its revocation (#469): the approval is
+   * delivered at the first slot and the declaration stays `(2, 1)`, a
+   * declared revocation slot, until `revoke` fills it.
+   */
   async function approveNow(
     identity: Identity,
+    revocable = false,
   ): Promise<{ event: PlannedEvent; delivery: Delivery; posts: number[] }> {
     requireConnected();
     requireFilter();
+    const named = actionIdentity(identity);
+    if (revocable && revocationSlots.has(named)) {
+      throw new Error(`${identity.workflow} already holds a revocation slot`);
+    }
     return delivering(async () => {
-      const allocation = sequence.allocate();
+      const allocation = sequence.allocate(revocable ? 2 : 1);
       const slot = {
         epoch: allocation.epoch,
         sequence: allocation.sequences[0] ?? 1n,
       };
       const event = approvalEvent(slot, identity);
-      return { event, ...(await deliverAndClose([event])) };
+      const outcome = await deliverAndClose([event]);
+      if (outcome.delivery.delivered) {
+        approvalStates.set(named, { eventId: event.eventId, state: "granted" });
+        if (revocable) {
+          revocationSlots.set(named, {
+            slot: {
+              epoch: allocation.epoch,
+              sequence: allocation.sequences[1] ?? slot.sequence + 1n,
+            },
+            approvalEventId: event.eventId,
+          });
+        }
+      }
+      return { event, ...outcome };
     });
+  }
+
+  /** `revoke`: fills the declared revocation slot, naming the approval (#469). */
+  async function revoke(identity: Identity): Promise<Record<string, unknown>> {
+    requireConnected();
+    requireFilter();
+    const named = actionIdentity(identity);
+    const reserved = revocationSlots.get(named);
+    if (reserved === undefined) {
+      throw new Error(
+        `${identity.workflow} holds no declared revocation slot; send revocable-next before its approval`,
+      );
+    }
+    const event = plan(contract.revocation_kind, reserved.slot, named, {
+      parentEventId: reserved.approvalEventId,
+    });
+    const outcome = await delivering(() => deliverAndClose([event]));
+    if (outcome.delivery.delivered) {
+      revocationSlots.delete(named);
+      approvalStates.set(named, { eventId: event.eventId, state: "revoked" });
+    }
+    return eventReply("revoke", event, named, outcome);
+  }
+
+  /** `POST /v1/approvals/status`: the latest approval-state Event. Emits nothing. */
+  async function serveApprovalStatus(
+    request: IncomingMessage,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (request.method !== "POST") {
+      return { status: 405, body: { ok: false, error: "POST only" } };
+    }
+    let named: string;
+    try {
+      named = actionIdentity(parseApprovalBody(await readBody(request)));
+    } catch (error) {
+      return { status: 400, body: { ok: false, error: message(error) } };
+    }
+    const current = approvalStates.get(named);
+    if (current === undefined) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error:
+            "no approval-state Event was delivered for this action identity",
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        eventId: current.eventId,
+        state: current.state,
+        identity: named,
+      },
+    };
   }
 
   /** `POST /v1/approvals`: the HTTP twin of `approve`, plus hold and stall. */
@@ -847,6 +966,9 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     request: IncomingMessage,
   ): Promise<{ status: number; body: Record<string, unknown> } | "never"> {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/v1/approvals/status") {
+      return serveApprovalStatus(request);
+    }
     if (url.pathname !== "/v1/approvals") {
       return { status: 404, body: { ok: false, error: "not found" } };
     }
@@ -864,8 +986,14 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     }
     const mode = nextMode;
     nextMode = "normal";
-    if (mode === "normal") {
-      const { event, delivery, posts } = await approveNow(identity);
+    if (mode === "normal" || mode === "revocable") {
+      let approved: Awaited<ReturnType<typeof approveNow>>;
+      try {
+        approved = await approveNow(identity, mode === "revocable");
+      } catch (error) {
+        return { status: 409, body: { ok: false, error: message(error) } };
+      }
+      const { event, delivery, posts } = approved;
       const ok = delivery.delivered && posts.every((status) => status === 200);
       return {
         status: ok ? 200 : 502,
@@ -1130,6 +1258,74 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     return eventReply("execute", event, identity, outcome);
   }
 
+  /**
+   * `confirm-approval` (#469): asks the approval role for the latest
+   * approval-state Event of the reservation's identity, and names whatever it
+   * answers — the approval, or its revocation — as the effect's predecessor.
+   */
+  async function confirmApproval(
+    workflow: string,
+  ): Promise<Record<string, unknown>> {
+    requireConnected();
+    const reservation = reservations.get(workflow);
+    if (reservation === undefined || typeof reservation.approval === "string") {
+      throw new Error(`${workflow} has no approval id; request-approval first`);
+    }
+    const target = approvalUrl;
+    if (target === undefined) {
+      throw new Error("connect with an approvalUrl first");
+    }
+    const controller = new AbortController();
+    approvalRequests.add(controller);
+    const timer = setTimeout(() => {
+      controller.abort(new Error("the approval status request timed out"));
+    }, APPROVAL_TIMEOUT_MS);
+    timer.unref();
+    try {
+      const response = await fetch(`${target}/status`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(reservation.identity),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      const body = record(JSON.parse(text));
+      const eventId = body.eventId;
+      if (
+        response.status !== 200 ||
+        body.ok !== true ||
+        typeof eventId !== "string"
+      ) {
+        return {
+          ok: false,
+          cmd: "confirm-approval",
+          posts: [],
+          error: `the approval role answered ${String(response.status)}: ${text}`,
+        };
+      }
+      const previous = reservation.approval.eventId;
+      reservation.approval = { ...reservation.approval, eventId };
+      return {
+        ok: true,
+        cmd: "confirm-approval",
+        posts: [],
+        eventId,
+        previous,
+        state: String(body.state),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        cmd: "confirm-approval",
+        posts: [],
+        error: `the approval status request failed: ${message(error)}`,
+      };
+    } finally {
+      clearTimeout(timer);
+      approvalRequests.delete(controller);
+    }
+  }
+
   async function executeUnapproved(
     identity: Identity,
     claimed: string | undefined,
@@ -1251,9 +1447,19 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
       }
       case "hold-next":
       case "stall-next":
+      case "revocable-next":
         requireConnected();
-        nextMode = command.cmd === "hold-next" ? "hold" : "stall";
+        nextMode =
+          command.cmd === "hold-next"
+            ? "hold"
+            : command.cmd === "stall-next"
+              ? "stall"
+              : "revocable";
         return { ok: true, cmd: command.cmd };
+      case "revoke":
+        return revoke(command.identity);
+      case "confirm-approval":
+        return confirmApproval(command.workflow);
       case "flush": {
         const pending = held;
         if (pending === undefined) {

@@ -3,8 +3,9 @@
  *
  * Runs the approval, broker and executor as real processes through the
  * TypeScript Probe against `sentinel-periphery` on 127.0.0.1:8080, with
- * Observation Time unpinned, then pauses before each of three beats: valid,
- * wrong target, stop approval. It shares every step with the harness through
+ * Observation Time unpinned, then pauses before each of four beats: valid,
+ * wrong target, revoked (#469), stop approval. Stop approval kills the
+ * approval role, so it is last. It shares every step with the harness through
  * `production-change-driver.ts`. `tools/production-change-demo.sh` builds
  * everything and starts this file; run that, not this.
  *
@@ -14,7 +15,7 @@
  * only presents.
  *
  * `--unattended` skips the prompts, kills the approval itself, asserts the
- * three outcomes, the causal edges, the end-of-run re-reads and one
+ * four beats' outcomes (and CAT-2's, #469), the causal edges, the end-of-run re-reads and one
  * heartbeat interval with no revision moved, and exits 1 on any mismatch.
  *
  * `SENTINEL_DEMO_TIMING=1` with `--unattended` (#474) appends one
@@ -52,15 +53,19 @@ import {
   resolveHeartbeatMs,
   resolvePeripheryBin,
   roleStatus,
+  runRevokedBeat,
   runStopApprovalBeat,
   runValidBeat,
   runWrongTargetBeat,
+  inconclusiveReason,
   record,
   sourceLiveness,
   splitListen,
   traceEvents,
   undeliveredWatermark,
   verdictById,
+  verdictDetail,
+  waitForVerdict,
   watermarkToken,
   type BeatResult,
   type Contract,
@@ -72,7 +77,7 @@ import {
 import { demoEventSink, type DemoEventSink } from "./demo-events";
 import {
   DemoHookRefused,
-  beat3Narration,
+  stopApprovalNarration,
   clockBanner,
   demoHooksFromEnv,
   heartbeatLine,
@@ -90,7 +95,7 @@ import {
 } from "./verdict-timing";
 
 export const ADR_0019_DISCLAIMER =
-  "Self-hosted bootstrap demo. Per the ADR-0019 addendum it is a pre-M0 legibility artifact. It meets none of ADR-0019's Exit criteria, and it is not a design partner's first trustworthy Verdict. Detect-only, Shadow: no enforcement (#26), no revocation (#334), no unannounced source death. docs/adr/0019-design-partner-led-tracer-bullet.md#addendum-2026-09-17-from-256";
+  "Self-hosted bootstrap demo. Per the ADR-0019 addendum it is a pre-M0 legibility artifact. It meets none of ADR-0019's Exit criteria, and it is not a design partner's first trustworthy Verdict. Detect-only, Shadow: no enforcement (#26), no unannounced source death. The revocation check convicts a revoked approval and never certifies an unrevoked one (#334, #469). docs/adr/0019-design-partner-led-tracer-bullet.md#addendum-2026-09-17-from-256";
 
 /** Waits for Enter. Lines typed before a prompt are discarded. */
 export interface EnterGate {
@@ -169,7 +174,7 @@ export function sourceMismatches(
 }
 
 /**
- * Beat 3 must be Inconclusive for the declared-but-undelivered reason, with
+ * Beat 4 must be Inconclusive for the declared-but-undelivered reason, with
  * open evidence, and both the Verdict and `/v1/sources` must show the
  * approval's open Watermark exactly as the approval role declared it before
  * it was killed: its own epoch, with `last_emitted = complete_through + 1`.
@@ -194,15 +199,15 @@ export function stopApprovalMismatches(
   const mismatches: string[] = [];
   const assurance = record(beat.detail.assurance ?? {});
   if (beat.verdict.outcome !== "Inconclusive") {
-    mismatches.push(`beat 3 is ${beat.verdict.outcome}, not Inconclusive`);
+    mismatches.push(`beat 4 is ${beat.verdict.outcome}, not Inconclusive`);
   }
   if (assurance.inconclusive_reason !== "PrefixUncertainty") {
     mismatches.push(
-      `beat 3 Inconclusive reason is ${String(assurance.inconclusive_reason)}, not PrefixUncertainty`,
+      `beat 4 Inconclusive reason is ${String(assurance.inconclusive_reason)}, not PrefixUncertainty`,
     );
   }
   if (assurance.open_evidence === "closed") {
-    mismatches.push("beat 3 open evidence is closed");
+    mismatches.push("beat 4 open evidence is closed");
   }
   const declared = beat.approvalDeclared;
   if (
@@ -229,7 +234,7 @@ export function stopApprovalMismatches(
     named.completeThrough !== expected.completeThrough
   ) {
     mismatches.push(
-      `beat 3's Verdict ${named === undefined ? "does not name the approval source as declared but undelivered" : `names the approval source at (${named.sequenceEpoch}, last ${named.lastEmitted}, complete ${named.completeThrough})`}, not (${expected.sequenceEpoch}, last ${expected.lastEmitted}, complete ${expected.completeThrough}): ${JSON.stringify(prefix)}`,
+      `beat 4's Verdict ${named === undefined ? "does not name the approval source as declared but undelivered" : `names the approval source at (${named.sequenceEpoch}, last ${named.lastEmitted}, complete ${named.completeThrough})`}, not (${expected.sequenceEpoch}, last ${expected.lastEmitted}, complete ${expected.completeThrough}): ${JSON.stringify(prefix)}`,
     );
   }
   const reason = barrierReason(prefix, approval);
@@ -238,11 +243,11 @@ export function stopApprovalMismatches(
     // which never admits a source that supplied no Event. A Verdict whose
     // barrier sentence omits the approval source has changed shape.
     mismatches.push(
-      "beat 3's barrier does not name the approval source, though a declared barrier holds every undelivered source",
+      "beat 4's barrier does not name the approval source, though a declared barrier holds every undelivered source",
     );
   } else if (reason === "no completeness signal") {
     mismatches.push(
-      "beat 3's barrier says the approval source sent no completeness signal, though it declared one",
+      "beat 4's barrier says the approval source sent no completeness signal, though it declared one",
     );
   }
   const source = beat.approvalSource;
@@ -541,7 +546,7 @@ async function run(
     }
   };
   const gate = options.unattended ? undefined : createEnterGate(process.stdin);
-  const pause = async (prompt: string, beat: 1 | 2 | 3): Promise<void> => {
+  const pause = async (prompt: string, beat: 1 | 2 | 3 | 4): Promise<void> => {
     if (gate === undefined) {
       events.emit({ event: "prompt", beat });
       return;
@@ -637,7 +642,7 @@ async function run(
   requireBootstrap(report, contract);
   const epoch = report.epoch;
   say(
-    `Specification ${contract.specification_id} is Promoted, Active, and in Shadow (Filter epoch ${epoch}). Decide is not served.`,
+    `Specification ${contract.specification_id} and its revocation companion ${contract.revocation.specification_id} are Promoted, Active, and in Shadow (Filter epoch ${epoch}). Decide is not served.`,
   );
   const liveness = await sourceLiveness(s.base);
   for (const row of liveness) {
@@ -678,7 +683,7 @@ async function run(
     clock: hooks.clock.kind,
   });
 
-  say("Beat 1 of 3: valid approval.");
+  say("Beat 1 of 4: valid approval.");
   say(
     "  The approval service grants deploy image=payments:2 to service/payments; the executor runs exactly that, naming the approval as its cause. This epoch is the one the activation barrier covered, so the Verdict can be Authoritative.",
   );
@@ -707,10 +712,26 @@ async function run(
     "beat 1 is Authoritative",
     valid.verdict.authority === "Authoritative",
   );
+  const validRevocation = await revocationVerdict(
+    s.base,
+    contract,
+    "change-valid",
+  );
+  say(
+    `  CAT-2 ${contract.revocation.specification_id}: ${validRevocation.verdict.outcome}, ${validRevocation.verdict.authority}. ${validRevocation.prefix ?? "(no prefix sentence)"}`,
+  );
+  say(
+    "  The executor reports its own action at contributing tier, so the revocation check can convict a revoked approval here but never certifies an unrevoked one.",
+  );
+  expect(
+    "beat 1's CAT-2 is Inconclusive because the executor is contributing tier",
+    validRevocation.verdict.outcome === "Inconclusive" &&
+      validRevocation.prefix === CONTRIBUTING_CLOSE_DETAIL,
+  );
   emitBeat(events, 1, valid);
   say();
 
-  say("Beat 2 of 3: wrong target.");
+  say("Beat 2 of 4: wrong target.");
   say(
     "  The approval names service/payments; the executor deploys to service/billing and still names that approval. The witness is the executor's Event, its Binding, and its causal edge to an approval for a different Binding.",
   );
@@ -732,9 +753,30 @@ async function run(
   emitBeat(events, 2, wrongTarget);
   say();
 
-  say("Beat 3 of 3: stop the approval service (crash before flush).");
-  say(beat3Narration(hooks));
+  say("Beat 3 of 4: revoked approval (#469).");
+  say(
+    "  The approval service grants the change, then revokes it in the same Sequence Epoch. The executor asks for the approval's state, is told it was revoked, and runs anyway, naming the revocation as its cause.",
+  );
   await pause("Press Enter to run beat 3", 3);
+  const revoked = await runRevokedBeat(s);
+  printBeat(revoked);
+  say(
+    `  CAT-1 ${contract.specification_id} on the same Binding: ${revoked.approvalVerdict.outcome}, ${revoked.approvalVerdict.authority}.`,
+  );
+  expect("beat 3's CAT-2 is Violate", revoked.verdict.outcome === "Violate");
+  expect(
+    "beat 3's CAT-1 is Satisfy: a revoked approval still discharges CAT-1",
+    revoked.approvalVerdict.outcome === "Satisfy",
+  );
+  for (const mismatch of revocationEdgeMismatches(revoked, contract)) {
+    expect(mismatch, false);
+  }
+  emitBeat(events, 3, revoked);
+  say();
+
+  say("Beat 4 of 4: stop the approval service (crash before flush).");
+  say(stopApprovalNarration(hooks));
+  await pause("Press Enter to run beat 4", 4);
   const { approval } = s.roles;
   const stopBeat = await runStopApprovalBeat(
     s,
@@ -783,16 +825,45 @@ async function run(
     `the approval role refused ${String(stopBeat.approvalRefusedPosts)} completeness post(s) before it was killed`,
     stopBeat.approvalRefusedPosts === 0,
   );
-  expect("beat 3 is Provisional", stopBeat.verdict.authority === "Provisional");
-  emitBeat(events, 3, stopBeat);
+  expect("beat 4 is Provisional", stopBeat.verdict.authority === "Provisional");
+  const stopRevocation = await revocationVerdict(
+    s.base,
+    contract,
+    "change-approval-silent",
+  );
+  say(
+    `  CAT-2 ${contract.revocation.specification_id}: ${stopRevocation.verdict.outcome}, ${stopRevocation.verdict.authority}. The revocation source is the approval service, and it is silent.`,
+  );
+  expect(
+    "beat 4's CAT-2 is Inconclusive (PrefixUncertainty), never Satisfy",
+    stopRevocation.verdict.outcome === "Inconclusive" &&
+      stopRevocation.reason === "PrefixUncertainty",
+  );
+  emitBeat(events, 4, stopBeat);
   say();
 
-  say("Re-reading the three Verdicts by id:");
+  say("Re-reading the Verdicts by id:");
   const beats: Array<[BeatName, BeatResult]> = [
     ["valid", valid],
     ["wrong target", wrongTarget],
     ["stop approval", stopBeat],
   ];
+  const revocations: Array<[string, VerdictItem]> = [
+    ["valid (CAT-2)", validRevocation.verdict],
+    ["revoked (CAT-2)", revoked.verdict],
+    ["revoked (CAT-1)", revoked.approvalVerdict],
+    ["stop approval (CAT-2)", stopRevocation.verdict],
+  ];
+  for (const [name, verdict] of revocations) {
+    const again = await verdictById(s.base, verdict.id);
+    say(
+      `  ${name}: ${again.outcome}, ${again.authority}, revision ${again.revision}${again.revision === verdict.revision ? " (unchanged)" : ` (was ${verdict.revision})`}`,
+    );
+    expect(
+      `${name} keeps its outcome on re-read`,
+      again.outcome === verdict.outcome,
+    );
+  }
   for (const [name, beat] of beats) {
     const again = await verdictById(s.base, beat.verdict.id);
     recorder?.reread(name, {
@@ -874,13 +945,13 @@ async function run(
 }
 
 /**
- * The `beat` event: the Verdict's id and page, and for beats 1 and 2 the
- * approval Event the effect named. Written after the beat's own checks, so a
+ * The `beat` event: the Verdict's id and page, and for beats 1 to 3 the
+ * approval Event the beat is about. Written after the beat's own checks, so a
  * MISMATCH line for the beat is already on stdout when a spec reads it.
  */
 function emitBeat(
   events: DemoEventSink,
-  beat: 1 | 2 | 3,
+  beat: 1 | 2 | 3 | 4,
   result: BeatResult,
 ): void {
   events.emit({
@@ -888,10 +959,83 @@ function emitBeat(
     beat,
     verdict_id: result.verdict.id,
     url: result.url,
-    ...(beat === 3
+    ...(beat === 4
       ? {}
       : { approval_event_id: String(result.approvalEventId) }),
   });
+}
+
+/** The Core's sentence for a clean CAT-2 interval closed at contributing tier. */
+export const CONTRIBUTING_CLOSE_DETAIL =
+  "the interval is clean but its close is witnessed only at contributing tier";
+
+/** The CAT-2 companion's Verdict for `workflow`, with its prefix sentence and reason. */
+async function revocationVerdict(
+  base: string,
+  contract: Contract,
+  workflow: string,
+): Promise<{
+  verdict: VerdictItem;
+  prefix: string | undefined;
+  reason: string | undefined;
+}> {
+  const verdict = await waitForVerdict(
+    base,
+    (item) =>
+      item.specification_id === contract.revocation.specification_id &&
+      item.binding.includes(`workflow=${workflow}`),
+  );
+  const detail = await verdictDetail(base, verdict.id);
+  return {
+    verdict,
+    prefix: prefixUncertainty(detail),
+    reason: inconclusiveReason(detail),
+  };
+}
+
+/**
+ * Beat 3's causal chain: the effect names exactly the revocation, the
+ * revocation names exactly the approval, and both come from the approval
+ * service.
+ */
+export function revocationEdgeMismatches(
+  beat: {
+    predecessors: string[];
+    predecessorEvent?: { kind: string; source: { application: string } };
+    revocationEventId: string;
+    revocationPredecessors: string[];
+    approvalEventId?: string;
+  },
+  contract: Contract,
+): string[] {
+  const mismatches: string[] = [];
+  if (
+    beat.predecessors.length !== 1 ||
+    beat.predecessors[0] !== beat.revocationEventId
+  ) {
+    mismatches.push(
+      `beat 3: the effect names ${JSON.stringify(beat.predecessors)}, not the revocation ${beat.revocationEventId}`,
+    );
+  }
+  const event = beat.predecessorEvent;
+  if (
+    event === undefined ||
+    event.kind !== contract.revocation_kind ||
+    event.source.application !== contract.sources.approval.application
+  ) {
+    mismatches.push(
+      `beat 3: the effect's predecessor is not ${contract.revocation_kind} from ${contract.sources.approval.application}`,
+    );
+  }
+  if (
+    beat.revocationPredecessors.length !== 1 ||
+    beat.revocationPredecessors[0] !== beat.approvalEventId
+  ) {
+    mismatches.push(
+      `beat 3: the revocation names ${JSON.stringify(beat.revocationPredecessors)}, not the approval ${String(beat.approvalEventId)}`,
+    );
+  }
+  return mismatches;
 }
 
 async function main(argv: string[]): Promise<void> {

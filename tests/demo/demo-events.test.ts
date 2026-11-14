@@ -62,6 +62,12 @@ describe("createDemoEventEncoder", () => {
     const wrongId = validId
       .replace("service/payments", "service/billing")
       .replace("change-valid", "change-wrong-target");
+    const revokedId = validId
+      .replace(
+        "executor-requires-prior-approval",
+        "no-revocation-before-execution",
+      )
+      .replace("change-valid", "change-revoked");
     const stopId = validId.replace("change-valid", "change-approval-silent");
     expect(
       encodeAll([
@@ -83,18 +89,36 @@ describe("createDemoEventEncoder", () => {
           approval_event_id: "approval-1700000000001-1",
         },
         { event: "prompt", beat: 3 },
+        {
+          event: "beat",
+          beat: 3,
+          verdict_id: revokedId,
+          url: url(revokedId),
+          approval_event_id: "approval-1700000000002-1",
+        },
+        { event: "prompt", beat: 4 },
         { event: "approval-declared", pid: 101 },
         { event: "approval-exited", pid: 101 },
-        { event: "beat", beat: 3, verdict_id: stopId, url: url(stopId) },
+        { event: "beat", beat: 4, verdict_id: stopId, url: url(stopId) },
         { event: "done" },
       ]),
-    ).toHaveLength(10);
+    ).toHaveLength(12);
   });
 
-  it("refuses done before beat 3", () => {
+  it("refuses done before beat 4", () => {
     expect(() =>
       encodeAll([ready, { event: "prompt", beat: 1 }, { event: "done" }]),
-    ).toThrow(/done before beat 3/);
+    ).toThrow(/done before beat 4/);
+  });
+
+  it("refuses the approval role's exit outside beat 4 (#469)", () => {
+    expect(() =>
+      encodeAll([
+        ready,
+        { event: "prompt", beat: 1 },
+        { event: "approval-declared", pid: 101 },
+      ]),
+    ).toThrow(/outside beat 4/);
   });
 
   it.each<[string, Record<string, unknown>[]]>([

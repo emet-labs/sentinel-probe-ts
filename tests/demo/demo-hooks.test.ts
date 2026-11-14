@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   DemoHookRefused,
   WALL_ONLY_CHECKS,
-  beat3Narration,
+  stopApprovalNarration,
   clockBanner,
   demoHooksFromEnv,
   heartbeatLine,
@@ -160,14 +160,14 @@ describe("narration builders", () => {
     );
   });
 
-  it("keeps today's beat 3 narration on the wall clock", () => {
-    expect(beat3Narration(WALL)).toBe(
+  it("keeps today's stop-approval narration on the wall clock", () => {
+    expect(stopApprovalNarration(WALL)).toBe(
       "  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: the killed role going silent on the Sources page a minute later is liveness, not a Verdict input (#455). The Verdict page names the open Watermark under Uncertainty, and the Sources page marks it open.",
     );
   });
 
-  it("drops 'a minute later' from beat 3 on the pinned clock only", () => {
-    const text = beat3Narration(pinned);
+  it("drops 'a minute later' from the stop-approval beat on the pinned clock only", () => {
+    const text = stopApprovalNarration(pinned);
     expect(text).not.toContain("a minute later");
     expect(text).toContain(
       "the killed role going silent on the Sources page is liveness, not a Verdict input (#455)",

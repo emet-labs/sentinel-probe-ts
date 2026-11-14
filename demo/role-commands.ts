@@ -47,6 +47,8 @@ export const COMMAND_KEYS: Readonly<
     flush: NONE,
     "idle-epoch": NONE,
     redeliver: NONE,
+    "revocable-next": NONE,
+    revoke: IDENTITY_KEYS,
   },
   broker: {
     status: NONE,
@@ -64,6 +66,7 @@ export const COMMAND_KEYS: Readonly<
     lookalike: IDENTITY_KEYS,
     execute: ["workflow", "effectTarget", "effectOperation"],
     "execute-unapproved": [...IDENTITY_KEYS, "handle"],
+    "confirm-approval": ["workflow"],
   },
 };
 
@@ -71,12 +74,19 @@ export type RoleCommand =
   | { cmd: "status" | "filter" | "quit" }
   | { cmd: "connect"; base: string; approvalUrl: string | undefined }
   | {
-      cmd: "hold-next" | "stall-next" | "flush" | "idle-epoch" | "redeliver";
+      cmd:
+        | "hold-next"
+        | "stall-next"
+        | "flush"
+        | "idle-epoch"
+        | "redeliver"
+        | "revocable-next";
     }
   | {
-      cmd: "approve" | "grant" | "request-approval" | "lookalike";
+      cmd: "approve" | "grant" | "request-approval" | "lookalike" | "revoke";
       identity: Identity;
     }
+  | { cmd: "confirm-approval"; workflow: string }
   | {
       cmd: "execute";
       workflow: string;
@@ -111,6 +121,7 @@ export function parseCommand(role: Role, line: string): RoleCommand {
     case "flush":
     case "idle-epoch":
     case "redeliver":
+    case "revocable-next":
       return { cmd };
     case "connect":
       return {
@@ -123,7 +134,10 @@ export function parseCommand(role: Role, line: string): RoleCommand {
     case "grant":
     case "request-approval":
     case "lookalike":
+    case "revoke":
       return { cmd, identity: identityOf(cmd, args) };
+    case "confirm-approval":
+      return { cmd, workflow: required(cmd, args, "workflow") };
     case "execute":
       return {
         cmd,
@@ -142,7 +156,10 @@ export function parseCommand(role: Role, line: string): RoleCommand {
   }
 }
 
-/** The approval role's `POST /v1/approvals` body: the identity only. */
+/**
+ * The approval role's `POST /v1/approvals` and `POST /v1/approvals/status`
+ * body: the identity only.
+ */
 export function parseApprovalBody(text: string): Identity {
   const fields = objectOf(text, "approval request");
   return identityOf(

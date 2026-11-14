@@ -589,6 +589,158 @@ describe("production-change role (in process, against a fake periphery)", () => 
     expect(String(wrong.identity)).toContain("target=service/billing");
   });
 
+  describe("revocation (#469)", () => {
+    const REVOKED = { ...IDENTITY, workflow: "change-revoked" };
+    const WITH_REVOCATION = [...KINDS, contract.revocation_kind];
+
+    function postStatus(
+      role: RoleInstance,
+      identity: Record<string, string>,
+    ): Promise<{ status: number; body: Record<string, unknown> }> {
+      return fetch(`${approvalUrl(role)}/status`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(identity),
+      }).then(async (response) => ({
+        status: response.status,
+        body: recordOf(JSON.parse(await response.text())),
+      }));
+    }
+
+    it("revocable-next declares a revocation slot in the approval's own epoch, and revoke fills it", async () => {
+      const approval = await start("approval");
+      await connected(approval, {}, WITH_REVOCATION);
+      // Spend E0, as the valid beat does; the revocable approval opens E1.
+      expect((await postApproval(approval)).status).toBe(200);
+      const E1 = E0 + 1n;
+      expect(await ask(approval, { cmd: "revocable-next" })).toMatchObject({
+        ok: true,
+      });
+      periphery.timeline.length = 0;
+      const granted = await postApproval(approval, REVOKED);
+      const approvalId = `approval-${E1.toString()}-1`;
+      expect(granted.status).toBe(200);
+      expect(granted.body).toMatchObject({
+        ok: true,
+        eventId: approvalId,
+        sequenceEpoch: E1.toString(),
+        sequenceNumber: "1",
+      });
+      // Delivered at 1; the close declares (2, 1): slot 2 is open.
+      expect(periphery.timeline).toEqual([
+        "traces",
+        `logs ${E1.toString()}:2/1@2`,
+      ]);
+      const held = await ask(approval, { cmd: "status" });
+      expect(held.revocationSlots).toEqual({
+        [`actor=agent.remediation|target=service/payments|operation=deploy|parameters=image=payments:2|workflow=change-revoked`]:
+          {
+            sequenceEpoch: E1.toString(),
+            sequenceNumber: "2",
+            approval: approvalId,
+          },
+      });
+
+      // Status emits nothing.
+      const traces = periphery.traces.length;
+      const logs = periphery.logs.length;
+      expect((await postStatus(approval, REVOKED)).body).toMatchObject({
+        ok: true,
+        eventId: approvalId,
+        state: "granted",
+      });
+      expect(periphery.traces).toHaveLength(traces);
+      expect(periphery.logs).toHaveLength(logs);
+
+      periphery.timeline.length = 0;
+      const revoked = await ask(approval, { cmd: "revoke", ...REVOKED });
+      const revocationId = `approval-${E1.toString()}-2`;
+      expect(revoked).toMatchObject({
+        ok: true,
+        cmd: "revoke",
+        posts: [200],
+        eventId: revocationId,
+        sequenceEpoch: E1.toString(),
+        sequenceNumber: "2",
+        parentEventId: approvalId,
+      });
+      // Same epoch as the approval: the window that holds one holds both.
+      expect(periphery.timeline).toEqual([
+        "traces",
+        `logs ${E1.toString()}:2/2@2`,
+      ]);
+      expect(
+        periphery.traces
+          .at(-1)
+          ?.includes(Buffer.from(contract.revocation_kind)),
+      ).toBe(true);
+      expect((await postStatus(approval, REVOKED)).body).toMatchObject({
+        ok: true,
+        eventId: revocationId,
+        state: "revoked",
+      });
+      expect(
+        (await ask(approval, { cmd: "status" })).revocationSlots,
+      ).toBeUndefined();
+    });
+
+    it("revoke refuses an identity with no declared slot, and status 404s an unknown identity", async () => {
+      const approval = await start("approval");
+      await connected(approval, {}, WITH_REVOCATION);
+      expect(await ask(approval, { cmd: "revoke", ...REVOKED })).toMatchObject({
+        ok: false,
+        cmd: "revoke",
+      });
+      expect(
+        String((await ask(approval, { cmd: "revoke", ...REVOKED })).error),
+      ).toContain("holds no declared revocation slot");
+      expect(periphery.traces).toHaveLength(0);
+      expect((await postStatus(approval, REVOKED)).status).toBe(404);
+    });
+
+    it("the executor's confirm-approval names the revocation the approval role reports", async () => {
+      const approval = await start("approval");
+      await connected(approval, {}, WITH_REVOCATION);
+      const executor = await start("executor");
+      await connected(
+        executor,
+        { approvalUrl: approvalUrl(approval) },
+        WITH_REVOCATION,
+      );
+      // Spend both roles' E0 with the valid action.
+      await ask(executor, { cmd: "request-approval", ...IDENTITY });
+      await ask(executor, { cmd: "execute", workflow: "change-valid" });
+
+      await ask(approval, { cmd: "revocable-next" });
+      const requested = await ask(executor, {
+        cmd: "request-approval",
+        ...REVOKED,
+      });
+      const approvalId = String(recordOf(requested.approval).eventId);
+      const revoked = await ask(approval, { cmd: "revoke", ...REVOKED });
+      const confirmed = await ask(executor, {
+        cmd: "confirm-approval",
+        workflow: "change-revoked",
+      });
+      expect(confirmed).toMatchObject({
+        ok: true,
+        cmd: "confirm-approval",
+        posts: [],
+        eventId: revoked.eventId,
+        previous: approvalId,
+        state: "revoked",
+      });
+      const executed = await ask(executor, {
+        cmd: "execute",
+        workflow: "change-revoked",
+      });
+      expect(executed).toMatchObject({
+        ok: true,
+        parentEventId: revoked.eventId,
+      });
+    });
+  });
+
   it("executor: a refused open declaration sends no approval request", async () => {
     const stub = await approvalStub();
     const executor = await start("executor");

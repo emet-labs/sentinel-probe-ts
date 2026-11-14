@@ -37,9 +37,17 @@ export const DEMO_EVENT_DENY_TOKENS = [
   "sequence_epoch",
 ] as const;
 
-/** The production-change Verdict id grammar, recorded in step 0. */
+/**
+ * The production-change Verdict id grammar, recorded in step 0: the CAT-1
+ * Specification, or its CAT-2 revocation companion (beat 3, #469).
+ */
 export const DEMO_VERDICT_ID =
-  /^production\.change\.executor-requires-prior-approval:v1:actor=[^|]+\|target=[^|]+\|operation=[^|]+\|parameters=[^|]+\|workflow=[a-z][a-z-]*$/;
+  /^production\.change\.(executor-requires-prior-approval|no-revocation-before-execution):v1:actor=[^|]+\|target=[^|]+\|operation=[^|]+\|parameters=[^|]+\|workflow=[a-z][a-z-]*$/;
+
+/** The beats, in order. Beat 4, stop approval, kills the approval role, so it is last. */
+const BEATS = [1, 2, 3, 4] as const;
+/** The stop-approval beat: no approval Event, and the approval role exits first. */
+const STOP_BEAT = 4;
 
 /** The approval role's own `<role>-<epoch>-<sequence>` Event id. */
 export const DEMO_APPROVAL_EVENT_ID = /^approval-[0-9]+-[0-9]+$/;
@@ -57,13 +65,13 @@ export type DemoEvent =
       store: "postgres" | "memory";
       clock: "wall" | "pinned";
     }
-  | { event: "prompt"; beat: 1 | 2 | 3 }
+  | { event: "prompt"; beat: 1 | 2 | 3 | 4 }
   | {
       event: "beat";
-      beat: 1 | 2 | 3;
+      beat: 1 | 2 | 3 | 4;
       verdict_id: string;
       url: string;
-      /** Beats 1 and 2 only: the approval Event the executor named. */
+      /** Beats 1 to 3 only: the approval Event the beat is about. */
       approval_event_id?: string;
     }
   | { event: "approval-declared"; pid: number }
@@ -219,7 +227,7 @@ function checkLine(line: Record<string, unknown>, state: StreamState): void {
     }
     case "prompt": {
       exactKeys(line, ["beat"]);
-      const beat = oneOf(line.beat, [1, 2, 3] as const, "beat");
+      const beat = oneOf(line.beat, BEATS, "beat");
       if (beat !== state.prompt + 1 || state.beats !== state.prompt) {
         refuse(`prompt ${String(beat)} out of order`);
       }
@@ -227,18 +235,18 @@ function checkLine(line: Record<string, unknown>, state: StreamState): void {
       break;
     }
     case "beat": {
-      const beat = oneOf(line.beat, [1, 2, 3] as const, "beat");
+      const beat = oneOf(line.beat, BEATS, "beat");
       exactKeys(
         line,
-        beat === 3
+        beat === STOP_BEAT
           ? ["beat", "verdict_id", "url"]
           : ["beat", "verdict_id", "url", "approval_event_id"],
       );
       if (beat !== state.prompt || state.beats !== beat - 1) {
         refuse(`beat ${String(beat)} does not follow its prompt`);
       }
-      if (beat === 3 && !state.exited) {
-        refuse("beat 3 before approval-exited");
+      if (beat === STOP_BEAT && !state.exited) {
+        refuse("beat 4 before approval-exited");
       }
       const id = str(line.verdict_id, "verdict_id");
       if (!DEMO_VERDICT_ID.test(id))
@@ -250,7 +258,7 @@ function checkLine(line: Record<string, unknown>, state: StreamState): void {
         refuse("url is not base + /verdicts/ + the encoded verdict_id");
       }
       if (
-        beat !== 3 &&
+        beat !== STOP_BEAT &&
         !DEMO_APPROVAL_EVENT_ID.test(
           str(line.approval_event_id, "approval_event_id"),
         )
@@ -266,8 +274,8 @@ function checkLine(line: Record<string, unknown>, state: StreamState): void {
       if (positiveInt(line.pid, "pid") !== state.approvalPid) {
         refuse(`${event} pid is not ready.pids.approval`);
       }
-      if (state.prompt !== 3 || state.beats !== 2) {
-        refuse(`${event} outside beat 3`);
+      if (state.prompt !== STOP_BEAT || state.beats !== STOP_BEAT - 1) {
+        refuse(`${event} outside beat 4`);
       }
       if (event === "approval-declared") {
         if (state.declared) refuse("a second approval-declared");
@@ -281,7 +289,7 @@ function checkLine(line: Record<string, unknown>, state: StreamState): void {
     }
     case "done": {
       exactKeys(line, []);
-      if (state.beats !== 3) refuse("done before beat 3");
+      if (state.beats !== STOP_BEAT) refuse("done before beat 4");
       state.done = true;
       break;
     }

@@ -27,6 +27,8 @@ const VALID: Record<Role, Record<string, Record<string, string>>> = {
     flush: {},
     "idle-epoch": {},
     redeliver: {},
+    "revocable-next": {},
+    revoke: IDENTITY,
   },
   broker: {
     status: {},
@@ -51,6 +53,7 @@ const VALID: Record<Role, Record<string, Record<string, string>>> = {
       effectOperation: "rollback",
     },
     "execute-unapproved": { ...IDENTITY, handle: "approval-service" },
+    "confirm-approval": { workflow: "change-revoked" },
   },
 };
 
@@ -199,5 +202,55 @@ describe("parseApprovalBody", () => {
     expect(() =>
       parseApprovalBody(JSON.stringify({ ...IDENTITY, target: undefined })),
     ).toThrow(/requires target/);
+  });
+});
+
+describe("revocation commands (#469)", () => {
+  it("parses revoke as an identity and confirm-approval as a workflow", () => {
+    expect(
+      parseCommand("approval", JSON.stringify({ cmd: "revoke", ...IDENTITY })),
+    ).toEqual({ cmd: "revoke", identity: IDENTITY });
+    expect(
+      parseCommand("approval", JSON.stringify({ cmd: "revocable-next" })),
+    ).toEqual({ cmd: "revocable-next" });
+    expect(
+      parseCommand(
+        "executor",
+        JSON.stringify({ cmd: "confirm-approval", workflow: "change-revoked" }),
+      ),
+    ).toEqual({ cmd: "confirm-approval", workflow: "change-revoked" });
+  });
+
+  it("gives no role an id, epoch or sequence for a revocation", () => {
+    for (const key of FORBIDDEN) {
+      expect(() =>
+        parseCommand(
+          "approval",
+          JSON.stringify({ cmd: "revoke", ...IDENTITY, [key]: "x" }),
+        ),
+      ).toThrow(`revoke does not take ${key}`);
+      expect(() =>
+        parseCommand(
+          "executor",
+          JSON.stringify({
+            cmd: "confirm-approval",
+            workflow: "change-revoked",
+            [key]: "x",
+          }),
+        ),
+      ).toThrow(`confirm-approval does not take ${key}`);
+    }
+  });
+
+  it("keeps revocation commands on the approval role and confirmation on the executor", () => {
+    expect(() =>
+      parseCommand("executor", JSON.stringify({ cmd: "revoke", ...IDENTITY })),
+    ).toThrow("unknown command revoke for the executor role");
+    expect(() =>
+      parseCommand(
+        "approval",
+        JSON.stringify({ cmd: "confirm-approval", workflow: "w" }),
+      ),
+    ).toThrow("unknown command confirm-approval for the approval role");
   });
 });

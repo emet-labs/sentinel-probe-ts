@@ -155,7 +155,7 @@ export function heartbeatLine(
     : "  Heartbeats are off (SENTINEL_DEMO_HEARTBEAT_MS=0): sources show silent once a minute passes without completeness.";
 }
 
-export function beat3Narration(hooks: Pick<DemoHooks, "clock">): string {
+export function stopApprovalNarration(hooks: Pick<DemoHooks, "clock">): string {
   const silence =
     hooks.clock.kind === "pinned"
       ? "the killed role going silent on the Sources page is liveness"

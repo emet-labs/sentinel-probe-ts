@@ -32,6 +32,7 @@ import {
   postRaw,
   postsOf,
   requireBootstrap,
+  runRevokedBeat,
   resolvePeripheryBin,
   reviewBody,
   roleArgs,
@@ -332,15 +333,26 @@ function undeliveredUncertainty(sources: unknown[]): unknown[] {
 async function fakePeriphery(
   outcomes: Record<string, string>,
   sources: unknown[] = [],
+  revocationOutcomes: Record<string, string> = {},
 ): Promise<FakePeriphery> {
-  const rows = Object.entries(outcomes).map(([workflow, outcome]) => ({
-    id: `id-${workflow}`,
-    outcome,
-    authority: "Provisional",
-    revision: "1",
-    specification_id: contract.specification_id,
-    binding: `actor=a|workflow=${workflow}`,
-  }));
+  const rows = [
+    ...Object.entries(outcomes).map(([workflow, outcome]) => ({
+      id: `id-${workflow}`,
+      outcome,
+      authority: "Provisional",
+      revision: "1",
+      specification_id: contract.specification_id,
+      binding: `actor=a|workflow=${workflow}`,
+    })),
+    ...Object.entries(revocationOutcomes).map(([workflow, outcome]) => ({
+      id: `revocation-id-${workflow}`,
+      outcome,
+      authority: "Provisional",
+      revision: "1",
+      specification_id: contract.revocation.specification_id,
+      binding: `actor=a|workflow=${workflow}`,
+    })),
+  ];
   const fake: FakePeriphery = {
     base: "",
     posts: [],
@@ -350,8 +362,8 @@ async function fakePeriphery(
     close: () => Promise.resolve(),
   };
   let active = false;
-  const spec = () => ({
-    specification_id: contract.specification_id,
+  const spec = (specification_id: string) => ({
+    specification_id,
     readiness: active ? "active" : "warming",
     evaluation_mode: "shadow",
     may_notify: false,
@@ -370,7 +382,15 @@ async function fakePeriphery(
       body = {};
     } else if (url === "/v1/filters/current") {
       body = fake.reviewed
-        ? { filter: { epoch: 5, specifications: [spec()] } }
+        ? {
+            filter: {
+              epoch: 5,
+              specifications: [
+                spec(contract.specification_id),
+                spec(contract.revocation.specification_id),
+              ],
+            },
+          }
         : { filter: null };
     } else if (url.startsWith("/v1/candidates/")) {
       body = { promotion_blockers: [] };
@@ -458,6 +478,10 @@ interface FakeState {
   replyTiming: boolean;
   /** Whether each role has spent its barrier epoch's reserved slot. */
   spent: Record<"approval" | "executor", boolean>;
+  /** The revocation the approval role delivered (#469). */
+  revoked?: string;
+  /** The predecessor `confirm-approval` replaced the approval with. */
+  confirmed?: string;
 }
 
 /** The epoch a role's next action uses: E0 first, then a new one each time. */
@@ -601,14 +625,36 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
             },
           });
         }
+        case "revoke": {
+          const eventId = `approval-${state.epoch.approval.toString()}-2`;
+          state.revoked = eventId;
+          state.periphery.traces.push({
+            id: eventId,
+            kind: contract.revocation_kind,
+            application: contract.sources.approval.application,
+            predecessors:
+              state.lastDelivered === undefined ? [] : [state.lastDelivered],
+          });
+          return reply({ cmd: parsed.cmd, posts: [200], eventId });
+        }
+        case "confirm-approval":
+          state.confirmed = state.revoked ?? state.lastDelivered;
+          return reply({
+            cmd: parsed.cmd,
+            posts: [],
+            eventId: state.confirmed,
+            previous: state.lastDelivered,
+            state: state.revoked === undefined ? "granted" : "revoked",
+          });
         case "execute": {
           const eventId = `executor-${state.epoch.executor.toString()}-1`;
+          const predecessor = state.confirmed ?? state.lastDelivered;
+          state.confirmed = undefined;
           state.periphery.traces.push({
             id: eventId,
             kind: contract.effect_kind,
             application: contract.sources.executor.application,
-            predecessors:
-              state.lastDelivered === undefined ? [] : [state.lastDelivered],
+            predecessors: predecessor === undefined ? [] : [predecessor],
           });
           return reply({
             cmd: parsed.cmd,
@@ -740,6 +786,7 @@ describe("driver as presenter", () => {
         new Set([
           "/v1/candidates",
           `/v1/candidates/${contract.specification_id}/v1/review`,
+          `/v1/candidates/${contract.revocation.specification_id}/v1/review`,
           "/v1/filters/advance-readiness",
           "/v1/decide",
         ]),
@@ -756,6 +803,69 @@ describe("driver as presenter", () => {
     await expect(postRaw("http://127.0.0.1:9/v1/logs", "{}")).rejects.toThrow(
       /does not POST/,
     );
+  });
+
+  it("revoked: the effect names the revocation, which names the approval; CAT-2 Violate, CAT-1 Satisfy (#469)", async () => {
+    const periphery = await fakePeriphery({ "change-revoked": "Satisfy" }, [], {
+      "change-revoked": "Violate",
+    });
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+    });
+    periphery.reviewed = true;
+    try {
+      const beat = await runRevokedBeat(session);
+      expect(state.log).toEqual([
+        "approval revocable-next",
+        "executor request-approval",
+        "approval status",
+        "approval revoke",
+        "executor confirm-approval",
+        "executor execute",
+      ]);
+      expect(beat.verdict).toMatchObject({
+        outcome: "Violate",
+        specification_id: contract.revocation.specification_id,
+      });
+      expect(beat.approvalVerdict).toMatchObject({
+        outcome: "Satisfy",
+        specification_id: contract.specification_id,
+      });
+      expect(beat.confirmed).toMatchObject({ state: "revoked" });
+      expect(beat.predecessors).toEqual([beat.revocationEventId]);
+      expect(beat.predecessorEvent?.kind).toBe(contract.revocation_kind);
+      expect(beat.revocationPredecessors).toEqual([beat.approvalEventId]);
+      expect(beat.opened).toEqual([[200]]);
+      expect(beat.closes).toEqual([[200], [200], [200]]);
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("revoked: refuses to run on when the executor was not told of the revocation (#469)", async () => {
+    const periphery = await fakePeriphery({}, [], {});
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+    });
+    periphery.reviewed = true;
+    const ask = session.roles.approval.ask;
+    session.roles.approval.ask = (command) =>
+      command.cmd === "revoke"
+        ? Promise.resolve({
+            ok: true,
+            cmd: "revoke",
+            posts: [200],
+            eventId: "approval-x-2",
+          })
+        : ask(command);
+    try {
+      await expect(runRevokedBeat(session)).rejects.toThrow(
+        /not told its approval was revoked/,
+      );
+      expect(state.log).not.toContain("executor execute");
+    } finally {
+      await periphery.close();
+    }
   });
 
   it("valid: names the id the approval returned, and reads the predecessor by exact id", async () => {
@@ -929,6 +1039,9 @@ const TODAY = [
   "POST /v1/candidates",
   "GET /v1/candidates/production.change.executor-requires-prior-approval/v1",
   "POST /v1/candidates/production.change.executor-requires-prior-approval/v1/review",
+  "POST /v1/candidates",
+  "GET /v1/candidates/production.change.no-revocation-before-execution/v1",
+  "POST /v1/candidates/production.change.no-revocation-before-execution/v1/review",
   "GET /v1/filters/current",
   "approval status",
   "broker status",
@@ -1354,7 +1467,7 @@ describe("unattended checks", () => {
         contract,
       ),
     ).toEqual([
-      "beat 3's barrier does not name the approval source, though a declared barrier holds every undelivered source",
+      "beat 4's barrier does not name the approval source, though a declared barrier holds every undelivered source",
     ]);
     // Per source: the executor's segment alone does not stand in for the
     // approval's, and another source's "no completeness signal" is not the

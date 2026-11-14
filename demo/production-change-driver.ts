@@ -133,9 +133,18 @@ export interface Contract {
   approval_kind: string;
   effect_kind: string;
   grant_kind: string;
+  /** The CAT-2 veto: the approval service's revocation (#469). */
+  revocation_kind: string;
   decision_attribute: string;
   decision_granted: string;
   citation_anchor: string;
+  /** The CAT-2 revocation companion Specification (#469). */
+  revocation: {
+    specification_id: string;
+    specification_version: string;
+    pattern_id: string;
+    citation_anchor: string;
+  };
   sources: {
     approval: { application: string; source: string };
     executor: { application: string; source: string };
@@ -795,12 +804,22 @@ export interface BootstrapReport {
   proposed: { status: number; text: string };
   candidate: { status: number; text: string; body: Record<string, unknown> };
   review: { status: number; body: string };
+  /** The CAT-2 revocation companion's propose, read and review (#469). */
+  revocationProposed: { status: number; text: string };
+  revocationCandidate: {
+    status: number;
+    text: string;
+    body: Record<string, unknown>;
+  };
+  revocationReview: { status: number; body: string };
   warming: Record<string, unknown>;
   epoch: string;
   /** Per role, the status of its Filter acknowledgement, still on `E0 (1, 0)`. */
   barrierCloses: number[][];
   advanced: { status: number; body: string };
   active: Record<string, unknown>;
+  /** The CAT-2 companion's Filter entry after advance-readiness (#469). */
+  revocationActive: Record<string, unknown>;
   decide: { status: number };
 }
 
@@ -882,8 +901,8 @@ function onePerPost(posts: number[]): number[][] {
 }
 
 /**
- * Connects the roles, proposes and reviews the Candidate, and clears the
- * activation barrier. Each role declares its own barrier epoch `E0` open
+ * Connects the roles, proposes and reviews the CAT-1 Candidate and then its
+ * CAT-2 revocation companion (#469), and clears the activation barrier. Each role declares its own barrier epoch `E0` open
  * with one Event pending, `(last_emitted 1, complete_through 0)`, and
  * acknowledges the new Filter epoch on it. No role may allocate before
  * `advance-readiness`, so every role must still be on `E0 (1, 0)` then. The
@@ -937,6 +956,19 @@ export async function bootstrap(
     `${s.base}/v1/candidates/${contract.specification_id}/v1/review`,
     reviewBody(reviewNanos(s.cfg.clock)),
   );
+  const revocationId = contract.revocation.specification_id;
+  const revocationVersion = contract.revocation.specification_version;
+  const revocationProposed = await postJson(
+    `${s.base}/v1/candidates`,
+    revocationProposeBody(contract, contractText),
+  );
+  const revocationCandidate = await getJson(
+    `${s.base}/v1/candidates/${revocationId}/${revocationVersion}`,
+  );
+  const revocationReview = await postRaw(
+    `${s.base}/v1/candidates/${revocationId}/${revocationVersion}/review`,
+    reviewBody(reviewNanos(s.cfg.clock)),
+  );
   const warming = (await getJson(`${s.base}/v1/filters/current`)).body;
   const epoch = String(record(warming.filter).epoch);
   const barrierCloses: number[][] = [];
@@ -957,9 +989,9 @@ export async function bootstrap(
     `${s.base}/v1/filters/advance-readiness`,
     "{}",
   );
-  const active = specification(
-    (await getJson(`${s.base}/v1/filters/current`)).body,
-  );
+  const current = (await getJson(`${s.base}/v1/filters/current`)).body;
+  const active = specification(current, contract.specification_id);
+  const revocationActive = specification(current, revocationId);
   const decide = await postRaw(`${s.base}/v1/decide`, "{}");
   return {
     connects,
@@ -976,11 +1008,19 @@ export async function bootstrap(
       body: candidate.body,
     },
     review,
+    revocationProposed,
+    revocationCandidate: {
+      status: revocationCandidate.status,
+      text: revocationCandidate.text,
+      body: revocationCandidate.body,
+    },
+    revocationReview,
     warming,
     epoch,
     barrierCloses,
     advanced,
     active,
+    revocationActive,
     decide: { status: decide.status },
   };
 }
@@ -1045,22 +1085,44 @@ export function requireBootstrap(r: BootstrapReport, contract: Contract): void {
     fail("Promotion blockers are not empty", r.candidate.text);
   }
   if (r.review.status !== 200) fail("review", r.review.body);
-  const warming = specification(r.warming);
-  if (
-    warming.specification_id !== contract.specification_id ||
-    warming.readiness !== "warming" ||
-    warming.evaluation_mode !== "shadow" ||
-    warming.may_notify !== false
-  ) {
-    fail("the published Specification is not Warming in Shadow", warming);
+  if (r.revocationProposed.status !== 200) {
+    fail("propose the CAT-2 revocation companion", r.revocationProposed.text);
+  }
+  if (r.revocationCandidate.status !== 200) {
+    fail("CAT-2 candidate read", r.revocationCandidate.text);
+  }
+  const revocationBlockers = r.revocationCandidate.body.promotion_blockers;
+  if (!Array.isArray(revocationBlockers) || revocationBlockers.length !== 0) {
+    fail(
+      "the CAT-2 Candidate's Promotion blockers are not empty",
+      r.revocationCandidate.text,
+    );
+  }
+  if (r.revocationReview.status !== 200) {
+    fail("CAT-2 review", r.revocationReview.body);
+  }
+  for (const id of [
+    contract.specification_id,
+    contract.revocation.specification_id,
+  ]) {
+    const warming = specification(r.warming, id);
+    if (
+      warming.readiness !== "warming" ||
+      warming.evaluation_mode !== "shadow" ||
+      warming.may_notify !== false
+    ) {
+      fail(`${id} is not Warming in Shadow`, warming);
+    }
   }
   if (r.advanced.status !== 200) fail("advance-readiness", r.advanced.body);
-  if (
-    r.active.readiness !== "active" ||
-    r.active.evaluation_mode !== "shadow" ||
-    r.active.may_notify !== false
-  ) {
-    fail("the Specification did not become Active in Shadow", r.active);
+  for (const active of [r.active, r.revocationActive]) {
+    if (
+      active.readiness !== "active" ||
+      active.evaluation_mode !== "shadow" ||
+      active.may_notify !== false
+    ) {
+      fail("a Specification did not become Active in Shadow", active);
+    }
   }
   if (r.decide.status !== 404) fail("Decide is served", r.decide);
 }
@@ -1394,6 +1456,196 @@ export async function runWrongTargetBeat(
     approvalLastDelivered,
     effectEventId,
     ...edge,
+  };
+}
+
+/** Matches the CAT-2 revocation companion's Verdict for `workflow` (#469). */
+function revocationMatch(
+  contract: Contract,
+  workflow: string,
+): (item: VerdictItem) => boolean {
+  return (item) =>
+    item.specification_id === contract.revocation.specification_id &&
+    item.binding.includes(`workflow=${workflow}`);
+}
+
+/** The Inconclusive reason a Verdict detail carries, if any. */
+export function inconclusiveReason(
+  detail: Record<string, unknown>,
+): string | undefined {
+  const reason = record(detail.assurance).inconclusive_reason;
+  return typeof reason === "string" ? reason : undefined;
+}
+
+export interface RevokedBeat extends BeatResult {
+  /** The CAT-1 Verdict for the same Binding: the revoked approval discharges it. */
+  approvalVerdict: VerdictItem;
+  /** The revocation's Event id, as the approval role reported it. */
+  revocationEventId: string;
+  /** The executor's `confirm-approval` reply. */
+  confirmed: Record<string, unknown>;
+  /** The revocation's `causal_predecessors` from `/v1/traces`, by exact id. */
+  revocationPredecessors: string[];
+}
+
+/**
+ * Revoked (#469), on a new Sequence Epoch. The approval role is told to make
+ * its next approval revocable, so it reserves the next slot of the same
+ * epoch for the revocation. The executor opens its epoch and asks; the
+ * approval role delivers the approval and declares `(2, 1)`. The approval
+ * role then revokes into that slot, naming the approval, and closes `(2, 2)`.
+ * The executor confirms the approval's state, is told it was revoked, and
+ * runs anyway, naming the revocation as its predecessor.
+ *
+ * CAT-2 settles Violate: an anchor-tier revocation lies between the approval
+ * and the action. CAT-1 settles Satisfy on the same Binding: a revoked
+ * approval still discharges it, which is the gap the companion closes.
+ */
+export async function runRevokedBeat(s: BeatSession): Promise<RevokedBeat> {
+  const contract = loadContract(s.cfg.repoRoot);
+  const workflow = "change-revoked";
+  await askOk(s.roles.approval, { cmd: "revocable-next" });
+  const { requested, approval, approvalEventId, approvalLastDelivered } =
+    await requestedApproval(s, action("change-revoked"));
+  const revoked = await askOk(s.roles.approval, {
+    cmd: "revoke",
+    ...action(workflow),
+  });
+  const revocationEventId = String(revoked.eventId);
+  const confirmed = await askOk(s.roles.executor, {
+    cmd: "confirm-approval",
+    workflow,
+  });
+  if (
+    confirmed.state !== "revoked" ||
+    confirmed.eventId !== revocationEventId
+  ) {
+    throw new DriverError(
+      `the executor was not told its approval was revoked: ${shownReply(confirmed)}`,
+    );
+  }
+  const executed = await askOk(s.roles.executor, { cmd: "execute", workflow });
+  const opened = onePerPost(postsOf(requested));
+  const closes = [
+    ...onePerPost(postsOf(approval)),
+    ...onePerPost(postsOf(revoked)),
+    ...onePerPost(postsOf(executed)),
+  ];
+  requireOpened(opened, [[200]]);
+  requireClosed(closes);
+  const verdict = await waitForVerdict(
+    s.base,
+    revocationMatch(contract, workflow),
+    (item) => item.outcome === "Violate",
+    s.cfg.verdictWait,
+  );
+  const approvalVerdict = await waitForVerdict(
+    s.base,
+    specificationMatch(contract, workflow),
+    (item) => item.outcome === "Satisfy",
+    s.cfg.verdictWait,
+  );
+  const detail = await verdictDetail(s.base, verdict.id);
+  const effectEventId = String(executed.eventId);
+  const edge = await causalEdge(s.base, effectEventId);
+  const revocationPredecessors =
+    (await traceEvents(s.base)).find((event) => event.id === revocationEventId)
+      ?.causalPredecessors ?? [];
+  return {
+    verdict,
+    detail,
+    url: verdictUrl(s, verdict),
+    notes: [
+      `The approval role granted ${approvalEventId}, then revoked it with ${revocationEventId} in the same Sequence Epoch. The executor asked for the approval's state, was told it was revoked, and ran anyway: its Event ${effectEventId} names ${edge.predecessors.join(", ") || "no Event"} as its causal predecessor.`,
+      `CAT-1 (${contract.specification_id}): ${approvalVerdict.outcome}, ${approvalVerdict.authority}. A revoked approval still discharges CAT-1.`,
+      `CAT-2 (${contract.revocation.specification_id}): ${verdict.outcome}, ${verdict.authority}. The revocation lies between the approval and the action, and the approval service that witnesses it is anchor tier.`,
+    ],
+    opened,
+    closes,
+    approvalEventId,
+    approvalLastDelivered,
+    effectEventId,
+    ...edge,
+    approvalVerdict,
+    revocationEventId,
+    confirmed,
+    revocationPredecessors,
+  };
+}
+
+export interface RevocationInFlight {
+  /** CAT-2 while the declared revocation slot is open. */
+  open: VerdictItem;
+  openDetail: Record<string, unknown>;
+  /** CAT-1 for the same Binding while the slot is open. */
+  openApproval: VerdictItem;
+  /** CAT-2 after the late revocation. */
+  late: VerdictItem;
+  lateDetail: Record<string, unknown>;
+  /** CAT-1 after the late revocation. */
+  lateApproval: VerdictItem;
+  approvalEventId: string;
+  revocationEventId: string;
+  effectEventId: string;
+}
+
+/**
+ * Revocation in flight, then a late revocation (#469; the harness only). The
+ * approval role reserves a revocation slot and the executor runs while it is
+ * open, naming the approval: the approval source's Watermark is behind its
+ * last declared sequence, so CAT-2 is Inconclusive (prefix) naming that
+ * Watermark, never Satisfy. The approval role then revokes into the slot. The
+ * effect could not have seen that revocation, so the two are Concurrent:
+ * CAT-2 is observationally Inconclusive, and CAT-1 settles Satisfy.
+ */
+export async function runRevocationInFlight(
+  s: BeatSession,
+): Promise<RevocationInFlight> {
+  const contract = loadContract(s.cfg.repoRoot);
+  const workflow = "change-revocation-in-flight";
+  await askOk(s.roles.approval, { cmd: "revocable-next" });
+  const { approvalEventId } = await requestedApproval(s, action(workflow));
+  const executed = await askOk(s.roles.executor, { cmd: "execute", workflow });
+  const open = await waitForVerdict(
+    s.base,
+    revocationMatch(contract, workflow),
+    (item) => item.outcome === "Inconclusive",
+    s.cfg.verdictWait,
+  );
+  const openDetail = await verdictDetail(s.base, open.id);
+  const openApproval = await waitForVerdict(
+    s.base,
+    specificationMatch(contract, workflow),
+    undefined,
+    s.cfg.verdictWait,
+  );
+  const revoked = await askOk(s.roles.approval, {
+    cmd: "revoke",
+    ...action(workflow),
+  });
+  const late = await waitForVerdict(
+    s.base,
+    revocationMatch(contract, workflow),
+    (item) => item.revision !== open.revision,
+    s.cfg.verdictWait,
+  );
+  const lateDetail = await verdictDetail(s.base, late.id);
+  const lateApproval = await waitForVerdict(
+    s.base,
+    specificationMatch(contract, workflow),
+    (item) => item.outcome === "Satisfy",
+    s.cfg.verdictWait,
+  );
+  return {
+    open,
+    openDetail,
+    openApproval,
+    late,
+    lateDetail,
+    lateApproval,
+    approvalEventId,
+    revocationEventId: String(revoked.eventId),
+    effectEventId: String(executed.eventId),
   };
 }
 
@@ -1924,17 +2176,89 @@ export function proposeBody(contract: Contract, contractText: string): string {
   });
 }
 
+/** The CAT-2 revocation companion's propose body (#469). */
+export function revocationProposeBody(
+  contract: Contract,
+  contractText: string,
+): string {
+  const approval = {
+    monitored_application: contract.sources.approval.application,
+    source: contract.sources.approval.source,
+  };
+  return JSON.stringify({
+    pattern_id: contract.revocation.pattern_id,
+    specification_id: contract.revocation.specification_id,
+    specification_version: contract.revocation.specification_version,
+    schema_version: contract.schema_version,
+    arguments: {
+      binding_attribute: { attribute_key: contract.binding_attribute },
+      after: {
+        selector: {
+          kind: contract.approval_kind,
+          required_attributes: {
+            [contract.decision_attribute]: contract.decision_granted,
+          },
+        },
+      },
+      until: {
+        selector: { kind: contract.effect_kind, required_attributes: {} },
+      },
+      veto: {
+        selector: { kind: contract.revocation_kind, required_attributes: {} },
+      },
+    },
+    evidence: {
+      after_source: approval,
+      until_source: {
+        monitored_application: contract.sources.executor.application,
+        source: contract.sources.executor.source,
+      },
+      veto_source: approval,
+    },
+    artifacts: [
+      {
+        id: "production-change-contract",
+        kind: "runbook",
+        text: contractText,
+      },
+    ],
+    citations: [
+      {
+        artifact: "production-change-contract",
+        anchor: contract.revocation.citation_anchor,
+      },
+    ],
+    rationale:
+      "The approval opens the interval, the executor's effect closes it, and a revocation from the approval service for the same action identity inside it is the veto. The executor reports its own action, so this Specification convicts a revoked approval and never certifies an unrevoked one.",
+    corpus: contract.corpus,
+  });
+}
+
+/**
+ * The published Filter entry for `specificationId`. Selected by id: the demo
+ * publishes the CAT-1 Specification and its CAT-2 companion (#469), so the
+ * first entry is not "the" Specification.
+ */
 export function specification(
   body: Record<string, unknown>,
+  specificationId: string,
 ): Record<string, unknown> {
   const filter = record(body.filter);
   const specs = filter.specifications;
-  if (!Array.isArray(specs) || specs.length === 0) {
+  if (!Array.isArray(specs)) {
     throw new DriverError(
       `filter has no Specification: ${JSON.stringify(body)}`,
     );
   }
-  return record(specs[0]);
+  const found = specs
+    .map(record)
+    .find((entry) => entry.specification_id === specificationId);
+  if (found === undefined) {
+    throw new DriverError(
+      `filter has no Specification ${specificationId}: ${JSON.stringify(body)}`,
+    );
+  }
+  return found;
 }
 
 export function items(body: Record<string, unknown>): VerdictItem[] {
@@ -1975,9 +2299,19 @@ function readContract(value: unknown): Contract {
     approval_kind: text(row, "approval_kind"),
     effect_kind: text(row, "effect_kind"),
     grant_kind: text(row, "grant_kind"),
+    revocation_kind: text(row, "revocation_kind"),
     decision_attribute: text(row, "decision_attribute"),
     decision_granted: text(row, "decision_granted"),
     citation_anchor: text(row, "citation_anchor"),
+    revocation: {
+      specification_id: text(record(row.revocation), "specification_id"),
+      specification_version: text(
+        record(row.revocation),
+        "specification_version",
+      ),
+      pattern_id: text(record(row.revocation), "pattern_id"),
+      citation_anchor: text(record(row.revocation), "citation_anchor"),
+    },
     sources: {
       approval: source("approval"),
       executor: source("executor"),

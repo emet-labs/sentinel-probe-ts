@@ -1394,6 +1394,118 @@ export interface SourceCompleteness {
   completeThrough: string;
 }
 
+/** Opening of the Core's declared-but-undelivered sentence (#553). */
+export const UNDELIVERED_DETAIL =
+  "declared but undelivered (completeness signal received, no Event)";
+
+/** Opening of the Core's activation barrier sentence. */
+export const BARRIER_DETAIL = "activation barrier is not cleared for:";
+
+/**
+ * How the Core prints one declared bound in the undelivered sentence: a
+ * present value as its number, `0` included, and an absent one as `none`.
+ * `api/src/candidate/production_change.rs` pins this rule.
+ */
+export function watermarkToken(value: string | null | undefined): string {
+  return value === null || value === undefined || value === "" ? "none" : value;
+}
+
+/** The one `PrefixUncertainty` detail of a Verdict detail body, if any. */
+export function prefixUncertainty(
+  detail: Record<string, unknown>,
+): string | undefined {
+  const assurance = detail.assurance;
+  if (typeof assurance !== "object" || assurance === null) {
+    return undefined;
+  }
+  const entries = Reflect.get(assurance, "uncertainty");
+  if (!Array.isArray(entries)) {
+    return undefined;
+  }
+  for (const entry of entries) {
+    if (
+      typeof entry === "object" &&
+      entry !== null &&
+      Reflect.get(entry, "reason") === "PrefixUncertainty"
+    ) {
+      const text = Reflect.get(entry, "detail");
+      return typeof text === "string" ? text : undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The declared Watermark the undelivered sentence names for one source,
+ * parsed from that source's own segment, or `undefined` when the sentence
+ * does not name it.
+ */
+export function undeliveredWatermark(
+  prefix: string,
+  source: { application: string; source: string },
+): SourceCompleteness | undefined {
+  const opening = `${UNDELIVERED_DETAIL}: `;
+  const start = prefix.indexOf(opening);
+  if (start < 0) {
+    return undefined;
+  }
+  const rest = prefix.slice(start + opening.length);
+  const end = rest.indexOf("; ");
+  const sentence = end < 0 ? rest : rest.slice(0, end);
+  const name = `${source.application}/${source.source} `;
+  for (const segment of sentence.split(", ")) {
+    if (!segment.startsWith(name)) {
+      continue;
+    }
+    const match =
+      /^sequence_epoch=(\S+) last_emitted=(\S+) complete_through=(\S+)$/.exec(
+        segment.slice(name.length),
+      );
+    if (match === null) {
+      return undefined;
+    }
+    return {
+      sequenceEpoch: match[1] ?? "",
+      lastEmitted: match[2] ?? "",
+      completeThrough: match[3] ?? "",
+    };
+  }
+  return undefined;
+}
+
+/**
+ * The barrier's reason for one source, read from that source's own
+ * parenthetical (which may itself hold parentheses, e.g. `(active)`), or
+ * `undefined` when the barrier sentence does not name it.
+ */
+export function barrierReason(
+  prefix: string,
+  source: { application: string; source: string },
+): string | undefined {
+  const start = prefix.indexOf(BARRIER_DETAIL);
+  if (start < 0) {
+    return undefined;
+  }
+  const sentence = prefix.slice(start + BARRIER_DETAIL.length);
+  const name = ` ${source.application}/${source.source} (`;
+  const named = sentence.indexOf(name);
+  const preceding = named < 0 ? "" : sentence.slice(named - 1, named);
+  if (named < 0 || (named > 0 && preceding !== ",")) {
+    return undefined;
+  }
+  let depth = 1;
+  const open = named + name.length;
+  for (let index = open; index < sentence.length; index += 1) {
+    const char = sentence[index];
+    if (char === "(") depth += 1;
+    if (char === ")") depth -= 1;
+    if (depth === 0) {
+      return sentence.slice(open, index);
+    }
+  }
+  return undefined;
+}
+
 export interface StopApprovalBeat extends BeatResult {
   /** What the approval role declared before it was killed. */
   approvalDeclared: SourceCompleteness & { posted: number };
@@ -1412,9 +1524,12 @@ export interface StopApprovalBeat extends BeatResult {
  * approval role declares sequence 1 on a new epoch, `(1, 0)`, and is killed
  * before it delivers that Event or replies. The executor's request fails,
  * and it delivers its effect with no approval reference, then closes.
- * Settles on Inconclusive. The open Watermark is on `/v1/sources`; the
- * Verdict's envelope records the approval source as not-recorded, because
- * the source supplied no Event to this Binding.
+ * Settles on Inconclusive. The Verdict names the open Watermark itself
+ * (#553): its PrefixUncertainty detail says the approval source is "declared
+ * but undelivered" with the `sequence_epoch`, `last_emitted` and
+ * `complete_through` it declared, and the barrier states its reason. The
+ * per-source envelope rows stay not-recorded, because Sentinel holds no Event
+ * from the source; `/v1/sources` shows the same declaration.
  */
 export async function runStopApprovalBeat(
   s: BeatSession,
@@ -1493,13 +1608,16 @@ export async function runStopApprovalBeat(
   const approvalSource = await approvalSourceCompleteness(s.base, contract);
   const effectEventId = String(executed.eventId);
   const edge = await causalEdge(s.base, effectEventId);
+  const prefix = prefixUncertainty(detail);
   const notes = [
     "The executor's request to the approval role failed when the approval process was killed; the executor's effect was delivered with no approval reference.",
     ...(typeof reason === "string" ? [`Inconclusive reason: ${reason}.`] : []),
+    prefix === undefined
+      ? "The Verdict carries no PrefixUncertainty detail."
+      : `Verdict page, Assurance Envelope, Uncertainty: "${prefix}". The approval source's per-source rows stay not recorded: Sentinel holds no Event from it.`,
     approvalSource === undefined
       ? `Sources page (${s.base}/sources): the approval source has no completeness row.`
-      : `Sources page (${s.base}/sources): the approval source reads "epoch ${approvalSource.sequenceEpoch} through ${approvalSource.completeThrough}"; the page does not render last emitted. From /v1/sources: Sequence Epoch ${approvalSource.sequenceEpoch}, last emitted ${approvalSource.lastEmitted}, complete through ${approvalSource.completeThrough}. Sequence ${approvalSource.lastEmitted} was declared and never delivered, so the Watermark is open.`,
-    "The Verdict page's Assurance Envelope lists the approval source as not-recorded: the source supplied no Event to this Binding. Show the Watermark on the Sources page; the declared last emitted comes from the terminal.",
+      : `Sources page (${s.base}/sources): epoch ${approvalSource.sequenceEpoch} · emitted through ${approvalSource.lastEmitted} · complete through ${approvalSource.completeThrough}, marked open. Sequence ${approvalSource.lastEmitted} was declared and never delivered.`,
   ];
   return {
     verdict,

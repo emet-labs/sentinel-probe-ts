@@ -7,6 +7,7 @@ import {
   action,
   ask,
   askOk,
+  barrierReason,
   bootstrap,
   bundleContains,
   getJson,
@@ -14,6 +15,7 @@ import {
   items,
   loadContract,
   postsOf,
+  prefixUncertainty,
   record,
   resolvePeripheryBin,
   roleStatus,
@@ -24,6 +26,7 @@ import {
   specification,
   stop,
   traceEvents,
+  undeliveredWatermark,
   verdictById,
   verdictDetail,
   waitForLog,
@@ -32,6 +35,7 @@ import {
   type DriverConfig,
   type VerdictItem,
 } from "../../demo/production-change-driver";
+import { stopApprovalMismatches } from "../../demo/production-change-demo";
 import { classifyFirst, type BeatObservation } from "../../demo/verdict-timing";
 
 const enabled = process.env.SENTINEL_PRODUCTION_CHANGE === "1";
@@ -284,6 +288,28 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(gap.outcome).toBe("Inconclusive");
         const gapDetail = stopBeat.detail;
         expect(record(gapDetail.assurance).open_evidence).not.toBe("closed");
+        // #553: the Verdict itself names the approval source's declared
+        // Watermark, and the barrier states the classifier's reason for it.
+        // The barrier was published against each role's bootstrap epoch and
+        // the stop beat opens a new one, so the reason is the epoch, never
+        // "no completeness signal". The docs quote this observed wording.
+        const gapPrefix = prefixUncertainty(gapDetail) ?? "";
+        expect(stopApprovalMismatches(stopBeat, contract), gapPrefix).toEqual(
+          [],
+        );
+        expect(
+          undeliveredWatermark(gapPrefix, contract.sources.approval),
+          gapPrefix,
+        ).toEqual({
+          sequenceEpoch: stopBeat.approvalDeclared.sequenceEpoch,
+          lastEmitted: "1",
+          completeThrough: "0",
+        });
+        expect(
+          barrierReason(gapPrefix, contract.sources.approval),
+          gapPrefix,
+        ).toBe("completeness signal reports another sequence epoch");
+        console.log(`stop-approval PrefixUncertainty: ${gapPrefix}`);
 
         const surface = await getText(`${session.base}/verdicts`);
         expect(surface.status, surface.body.slice(0, 200)).toBe(200);

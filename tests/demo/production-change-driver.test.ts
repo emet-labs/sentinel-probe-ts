@@ -22,6 +22,8 @@ import {
   DriverError,
   REPO_ROOT,
   askOk,
+  barrierReason,
+  watermarkToken,
   assertDriverPost,
   assertPortFree,
   bootstrap,
@@ -288,6 +290,44 @@ interface FakePeriphery {
   close(): Promise<void>;
 }
 
+/**
+ * The PrefixUncertainty the Core writes for the canned `/v1/sources` rows, as
+ * if each had declared and delivered nothing (#553): G1, the declared
+ * Watermarks, then the barrier's reason, which is another epoch.
+ */
+function undeliveredUncertainty(sources: unknown[]): unknown[] {
+  const named: string[] = [];
+  for (const row of sources) {
+    const source: unknown = Reflect.get(Object(row), "source");
+    const completeness: unknown = Reflect.get(Object(row), "completeness");
+    if (
+      typeof source !== "object" ||
+      source === null ||
+      typeof completeness !== "object" ||
+      completeness === null
+    )
+      continue;
+    const text = (value: unknown) =>
+      value === null || value === undefined ? "none" : String(value);
+    named.push(
+      `${text(Reflect.get(source, "monitored_application_id"))}/${text(Reflect.get(source, "source_id"))} sequence_epoch=${text(Reflect.get(completeness, "sequence_epoch"))} last_emitted=${text(Reflect.get(completeness, "last_emitted"))} complete_through=${text(Reflect.get(completeness, "complete_through"))}`,
+    );
+  }
+  if (named.length === 0) return [];
+  const barrier = named
+    .map(
+      (segment) =>
+        `${segment.split(" ")[0] ?? ""} (completeness signal reports another sequence epoch)`,
+    )
+    .join(", ");
+  return [
+    {
+      reason: "PrefixUncertainty",
+      detail: `G1 a required source supplied no Event; declared but undelivered (completeness signal received, no Event): ${named.join(", ")}; activation barrier is not cleared for: ${barrier}`,
+    },
+  ];
+}
+
 /** Canned periphery: bootstrap routes, one Verdict per workflow, sources and traces. */
 async function fakePeriphery(
   outcomes: Record<string, string>,
@@ -344,6 +384,7 @@ async function fakePeriphery(
           open_evidence: "no-closure-claim",
           settlement_basis: null,
           watermarks: [],
+          uncertainty: undeliveredUncertainty(sources),
         },
       };
     } else if (url === "/v1/sources") {
@@ -814,9 +855,13 @@ describe("driver as presenter", () => {
         completeThrough: "0",
         posted: 200,
       });
-      expect(stopApprovalMismatches(beat)).toEqual([]);
+      expect(stopApprovalMismatches(beat, contract)).toEqual([]);
       const notes = beat.notes.join("\n");
       expect(notes).toContain(`${periphery.base}/sources`);
+      expect(notes).toContain(
+        `declared but undelivered (completeness signal received, no Event): ${contract.sources.approval.application}/${contract.sources.approval.source} sequence_epoch=1000001 last_emitted=1 complete_through=0`,
+      );
+      expect(notes).not.toContain("does not render last emitted");
     } finally {
       await periphery.close();
     }
@@ -1108,6 +1153,24 @@ describe("unattended checks", () => {
     expect(sourceMismatches(contract, all("silent"))).toHaveLength(3);
   });
 
+  const approvalName = `${contract.sources.approval.application}/${contract.sources.approval.source}`;
+  const executorName = `${contract.sources.executor.application}/${contract.sources.executor.source}`;
+  const declared1 = {
+    sequenceEpoch: "1794000000123",
+    lastEmitted: "1",
+    completeThrough: "0",
+  };
+  /** The Core's PrefixUncertainty for the stop beat: the approval named with `declared`. */
+  const stopPrefix = (
+    declared: {
+      sequenceEpoch: string;
+      lastEmitted: string;
+      completeThrough: string;
+    },
+    approvalReason = "completeness signal reports another sequence epoch",
+  ) =>
+    `G1 a required source supplied no Event; declared but undelivered (completeness signal received, no Event): ${approvalName} sequence_epoch=${declared.sequenceEpoch} last_emitted=${declared.lastEmitted} complete_through=${declared.completeThrough}; activation barrier is not cleared for: ${approvalName} (${approvalReason}), ${executorName} (completeness signal reports another sequence epoch)`;
+
   const stopBeat = (
     overrides: {
       outcome?: string;
@@ -1123,6 +1186,7 @@ describe("unattended checks", () => {
         lastEmitted: string;
         completeThrough: string;
       };
+      prefix?: string | undefined;
     } = {},
   ) => ({
     verdict: {
@@ -1137,6 +1201,17 @@ describe("unattended checks", () => {
       assurance: {
         inconclusive_reason: overrides.reason ?? "PrefixUncertainty",
         open_evidence: overrides.openEvidence ?? "no-closure-claim",
+        uncertainty:
+          "prefix" in overrides && overrides.prefix === undefined
+            ? []
+            : [
+                {
+                  reason: "PrefixUncertainty",
+                  detail:
+                    overrides.prefix ??
+                    stopPrefix(overrides.declared ?? declared1),
+                },
+              ],
       },
     },
     approvalSource:
@@ -1155,27 +1230,27 @@ describe("unattended checks", () => {
   });
 
   it("checks the stop-approval reason, open evidence and the role-reported open Watermark", () => {
-    expect(stopApprovalMismatches(stopBeat())).toEqual([]);
+    expect(stopApprovalMismatches(stopBeat(), contract)).toEqual([]);
     expect(
-      stopApprovalMismatches(stopBeat({ outcome: "Satisfy" })),
+      stopApprovalMismatches(stopBeat({ outcome: "Satisfy" }), contract),
     ).not.toEqual([]);
-    expect(stopApprovalMismatches(stopBeat({ reason: "Other" }))).not.toEqual(
-      [],
-    );
     expect(
-      stopApprovalMismatches(stopBeat({ openEvidence: "closed" })),
+      stopApprovalMismatches(stopBeat({ reason: "Other" }), contract),
     ).not.toEqual([]);
-    expect(stopApprovalMismatches(stopBeat({ source: undefined }))).not.toEqual(
-      [],
-    );
+    expect(
+      stopApprovalMismatches(stopBeat({ openEvidence: "closed" }), contract),
+    ).not.toEqual([]);
+    expect(
+      stopApprovalMismatches(stopBeat({ source: undefined }), contract),
+    ).not.toEqual([]);
     const closed = {
       sequenceEpoch: "1794000000123",
       lastEmitted: "1",
       completeThrough: "1",
     };
-    expect(stopApprovalMismatches(stopBeat({ source: closed }))).not.toEqual(
-      [],
-    );
+    expect(
+      stopApprovalMismatches(stopBeat({ source: closed }), contract),
+    ).not.toEqual([]);
     // The declared epoch is the role's, not a literal: a different epoch on
     // /v1/sources is a mismatch even with the right counters.
     expect(
@@ -1187,11 +1262,15 @@ describe("unattended checks", () => {
             completeThrough: "0",
           },
         }),
+        contract,
       ),
     ).not.toEqual([]);
     // last_emitted must be complete_through + 1.
     expect(
-      stopApprovalMismatches(stopBeat({ declared: closed, source: closed })),
+      stopApprovalMismatches(
+        stopBeat({ declared: closed, source: closed }),
+        contract,
+      ),
     ).not.toEqual([]);
     const two = {
       sequenceEpoch: "1794000000124",
@@ -1199,8 +1278,102 @@ describe("unattended checks", () => {
       completeThrough: "1",
     };
     expect(
-      stopApprovalMismatches(stopBeat({ declared: two, source: two })),
+      stopApprovalMismatches(
+        stopBeat({ declared: two, source: two }),
+        contract,
+      ),
     ).toEqual([]);
+  });
+
+  it("checks the Verdict names the approval source's declared Watermark (#553)", () => {
+    // Missing sentence.
+    expect(
+      stopApprovalMismatches(stopBeat({ prefix: undefined }), contract),
+    ).not.toEqual([]);
+    expect(
+      stopApprovalMismatches(
+        stopBeat({ prefix: "G1 a required source supplied no Event" }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    // Epoch mismatch.
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: stopPrefix({ ...declared1, sequenceEpoch: "13" }),
+        }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    // last_emitted mismatch.
+    expect(
+      stopApprovalMismatches(
+        stopBeat({ prefix: stopPrefix({ ...declared1, lastEmitted: "2" }) }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    // complete_through: the token rule, `0` and not `none`.
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: stopPrefix({ ...declared1, completeThrough: "none" }),
+        }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    // "no completeness signal" for the approval source.
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: stopPrefix(declared1, "no completeness signal"),
+        }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    // The barrier must name the approval source: under a declared barrier an
+    // undelivered source is always pending (#553 review N5).
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: `G1 a required source supplied no Event; declared but undelivered (completeness signal received, no Event): ${approvalName} sequence_epoch=1794000000123 last_emitted=1 complete_through=0`,
+        }),
+        contract,
+      ),
+    ).toEqual([
+      "beat 3's barrier does not name the approval source, though a declared barrier holds every undelivered source",
+    ]);
+    // Per source: the executor's segment alone does not stand in for the
+    // approval's, and another source's "no completeness signal" is not the
+    // approval's.
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: `G1 a required source supplied no Event; declared but undelivered (completeness signal received, no Event): ${executorName} sequence_epoch=1794000000123 last_emitted=1 complete_through=0`,
+        }),
+        contract,
+      ),
+    ).not.toEqual([]);
+    expect(
+      stopApprovalMismatches(
+        stopBeat({
+          prefix: `G1 a required source supplied no Event; declared but undelivered (completeness signal received, no Event): ${approvalName} sequence_epoch=1794000000123 last_emitted=1 complete_through=0; activation barrier is not cleared for: ${approvalName} (completeness signal reaches the activation Watermark but the source supplied no Event), ${executorName} (no completeness signal)`,
+        }),
+        contract,
+      ),
+    ).toEqual([]);
+  });
+
+  it("parses one source's barrier reason through nested parentheses", () => {
+    const prefix = `G1 a required source supplied no Event; activation barrier is not cleared for: ${executorName} (source emitted through 1 and declared no completed boundary (active)), ${approvalName} (completeness signal reports another sequence epoch)`;
+    expect(barrierReason(prefix, contract.sources.executor)).toBe(
+      "source emitted through 1 and declared no completed boundary (active)",
+    );
+    expect(barrierReason(prefix, contract.sources.approval)).toBe(
+      "completeness signal reports another sequence epoch",
+    );
+    expect(barrierReason(prefix, contract.sources.broker)).toBeUndefined();
+    expect(watermarkToken("0")).toBe("0");
+    expect(watermarkToken(null)).toBe("none");
   });
 
   it("checks the causal edge against the approval kind, source and the approval role's own id", () => {

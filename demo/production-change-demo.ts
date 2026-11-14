@@ -38,9 +38,11 @@ import {
   Session,
   delay,
   assertPortFree,
+  barrierReason,
   bootstrap,
   bundleContains,
   loadContract,
+  prefixUncertainty,
   requireBootstrap,
   resolveHeartbeatMs,
   resolvePeripheryBin,
@@ -52,7 +54,9 @@ import {
   sourceLiveness,
   splitListen,
   traceEvents,
+  undeliveredWatermark,
   verdictById,
+  watermarkToken,
   type BeatResult,
   type Contract,
   type SourceCompleteness,
@@ -150,17 +154,27 @@ export function sourceMismatches(
 
 /**
  * Beat 3 must be Inconclusive for the declared-but-undelivered reason, with
- * open evidence, and `/v1/sources` must show the approval's open Watermark
- * exactly as the approval role declared it before it was killed: its own
- * epoch, with `last_emitted = complete_through + 1`. An Inconclusive for any
- * other reason is a mismatch.
+ * open evidence, and both the Verdict and `/v1/sources` must show the
+ * approval's open Watermark exactly as the approval role declared it before
+ * it was killed: its own epoch, with `last_emitted = complete_through + 1`.
+ *
+ * On the Verdict (#553) that means the PrefixUncertainty detail's own segment
+ * for the approval source, `<app>/<source> sequence_epoch=E last_emitted=L
+ * complete_through=C`, with each bound printed by {@link watermarkToken}; and
+ * the barrier's parenthetical for the approval source, which must exist and
+ * must never say "no completeness signal". Another source's segment or parenthetical is
+ * never read in its place. An Inconclusive for any other reason is a
+ * mismatch.
  */
-export function stopApprovalMismatches(beat: {
-  verdict: VerdictItem;
-  detail: Record<string, unknown>;
-  approvalSource: SourceCompleteness | undefined;
-  approvalDeclared: SourceCompleteness;
-}): string[] {
+export function stopApprovalMismatches(
+  beat: {
+    verdict: VerdictItem;
+    detail: Record<string, unknown>;
+    approvalSource: SourceCompleteness | undefined;
+    approvalDeclared: SourceCompleteness;
+  },
+  contract: Pick<Contract, "sources">,
+): string[] {
   const mismatches: string[] = [];
   const assurance = record(beat.detail.assurance ?? {});
   if (beat.verdict.outcome !== "Inconclusive") {
@@ -182,6 +196,37 @@ export function stopApprovalMismatches(beat: {
   ) {
     mismatches.push(
       `the approval role declared (${declared.sequenceEpoch}, last ${declared.lastEmitted}, complete ${declared.completeThrough}), not one undelivered sequence`,
+    );
+  }
+  const approval = contract.sources.approval;
+  const prefix = prefixUncertainty(beat.detail) ?? "";
+  const named = undeliveredWatermark(prefix, approval);
+  const expected = {
+    sequenceEpoch: declared.sequenceEpoch,
+    lastEmitted: watermarkToken(declared.lastEmitted),
+    completeThrough: watermarkToken(declared.completeThrough),
+  };
+  if (
+    named === undefined ||
+    named.sequenceEpoch !== expected.sequenceEpoch ||
+    named.lastEmitted !== expected.lastEmitted ||
+    named.completeThrough !== expected.completeThrough
+  ) {
+    mismatches.push(
+      `beat 3's Verdict ${named === undefined ? "does not name the approval source as declared but undelivered" : `names the approval source at (${named.sequenceEpoch}, last ${named.lastEmitted}, complete ${named.completeThrough})`}, not (${expected.sequenceEpoch}, last ${expected.lastEmitted}, complete ${expected.completeThrough}): ${JSON.stringify(prefix)}`,
+    );
+  }
+  const reason = barrierReason(prefix, approval);
+  if (reason === undefined) {
+    // The demo's Specification is published behind an activation barrier,
+    // which never admits a source that supplied no Event. A Verdict whose
+    // barrier sentence omits the approval source has changed shape.
+    mismatches.push(
+      "beat 3's barrier does not name the approval source, though a declared barrier holds every undelivered source",
+    );
+  } else if (reason === "no completeness signal") {
+    mismatches.push(
+      "beat 3's barrier says the approval source sent no completeness signal, though it declared one",
     );
   }
   const source = beat.approvalSource;
@@ -641,7 +686,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
 
   say("Beat 3 of 3: stop the approval service (crash before flush).");
   say(
-    "  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: the killed role going silent on the Sources page a minute later is liveness, not a Verdict input (#455). The open Watermark is on the Sources page.",
+    "  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: the killed role going silent on the Sources page a minute later is liveness, not a Verdict input (#455). The Verdict page names the open Watermark under Uncertainty, and the Sources page marks it open.",
   );
   await pause("Press Enter to run beat 3");
   const { approval } = s.roles;
@@ -682,7 +727,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
   say(
     `  The executor's request failed: ${String(stopBeat.approvalRequest.error ?? "(no error text)")}`,
   );
-  for (const mismatch of stopApprovalMismatches(stopBeat)) {
+  for (const mismatch of stopApprovalMismatches(stopBeat, contract)) {
     expect(mismatch, false);
   }
   expect(

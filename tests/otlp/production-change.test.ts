@@ -321,17 +321,33 @@ describe.skipIf(!enabled)("production-change CAT-1", () => {
         expect(listed.some((item) => item.id === wrongTarget.id)).toBe(true);
         expect(listed.some((item) => item.id === gap.id)).toBe(true);
 
-        // End-of-run re-reads: the three presenter beats keep their outcome
-        // through every later scenario. `concurrent` is deliberately not
-        // re-read: it reads Violate at end of run on main (#548, under
-        // investigation). `missingPredecessor` stays Violate but its
-        // revision moves, so it is not re-read either.
+        // End-of-run re-reads (#548): every scenario keeps its documented
+        // outcome through every later scenario. Later beats open new
+        // Sequence Epochs; under the ADR-0035 addendum an epoch that carries
+        // no Event of a Binding does not re-judge it, so `concurrent` stays
+        // Inconclusive at the revision the scenario read. Only `concurrent`
+        // pins its revision; the others pin their outcome.
         const validAgain = await verdictById(session.base, valid.id);
         expect(validAgain.outcome).toBe("Satisfy");
         expect(validAgain.authority).toBe("Authoritative");
         expect((await verdictById(session.base, wrongTarget.id)).outcome).toBe(
           "Violate",
         );
+        expect(
+          (await verdictById(session.base, wrongOperation.id)).outcome,
+        ).toBe("Violate");
+        const concurrentAgain = await verdictById(session.base, concurrent.id);
+        expect(concurrentAgain.outcome).toBe("Inconclusive");
+        expect(concurrentAgain.revision).toBe(concurrent.revision);
+        expect(
+          (await verdictById(session.base, missingPredecessor.id)).outcome,
+        ).toBe("Violate");
+        expect((await verdictById(session.base, reordered.id)).outcome).toBe(
+          "Satisfy",
+        );
+        const lookalikeAgain = await verdictById(session.base, lookalike.id);
+        expect(lookalikeAgain.outcome).toBe("Inconclusive");
+        expect(lookalikeAgain.authority).not.toBe("Authoritative");
         expect((await verdictById(session.base, gap.id)).outcome).toBe(
           "Inconclusive",
         );

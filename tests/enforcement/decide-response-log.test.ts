@@ -25,6 +25,7 @@ import { createSentinelTransport } from "../../src/client/transport";
 import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
+  type VerdictLogReceiverOptions,
 } from "../../src/otlp/log-receiver";
 import {
   decodeProbeLogExport,
@@ -240,6 +241,80 @@ describe("DecideResponse over OTLP logs", () => {
     expect(error).toBeInstanceOf(Error);
     if (error instanceof Error) expect(error.message).toBe("timeout");
   });
+
+  it("arms one injected timer for the request budget and resolves an answer that arrives after the ask", async () => {
+    const armed: bigint[] = [];
+    let disarmed = 0;
+    const receiver = await start({
+      decisionTimer: (budgetNs) => {
+        armed.push(budgetNs);
+        return () => {
+          disarmed += 1;
+        };
+      },
+    });
+    const pending = receiver.decide(
+      create(DecideRequestSchema, {
+        requestId: "req-late",
+        remainingTransportBudgetNanoseconds: 40_000_000n,
+      }),
+    );
+    expect(armed).toEqual([40_000_000n]);
+    const posted = await post(
+      receiver,
+      decisionLog("req-late", DecisionAction.DENY),
+    );
+    expect(posted.status).toBe(200);
+    const response = await pending;
+    expect(response.action).toBe(DecisionAction.DENY);
+    expect(disarmed).toBe(1);
+  });
+
+  it("fails the ask when the injected timer expires, even from inside the arm call", async () => {
+    const receiver = await start({
+      decisionTimer: (_budgetNs, expire) => {
+        expire();
+        return () => undefined;
+      },
+    });
+    const error = await receiver
+      .decide(
+        create(DecideRequestSchema, {
+          requestId: "req-expired",
+          remainingTransportBudgetNanoseconds: 40_000_000n,
+        }),
+      )
+      .then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+    expect(error).toBeInstanceOf(Error);
+    if (error instanceof Error) expect(error.message).toBe("timeout");
+    // A late answer does not change the expired ask, and is kept for a new one.
+    const posted = await post(
+      receiver,
+      decisionLog("req-expired", DecisionAction.PERMIT),
+    );
+    expect(posted.status).toBe(200);
+  });
+
+  it("arms no timer when the budget is absent", async () => {
+    let armed = 0;
+    const receiver = await start({
+      decisionTimer: () => {
+        armed += 1;
+        return () => undefined;
+      },
+    });
+    const error = await receiver
+      .decide(create(DecideRequestSchema, { requestId: "req-no-budget" }))
+      .then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+    expect(error).toBeInstanceOf(Error);
+    expect(armed).toBe(0);
+  });
 });
 
 function fromGolden(body: Uint8Array): DecideResponse {
@@ -292,8 +367,10 @@ function decisionLog(requestId: string, action: DecisionAction): Uint8Array {
   });
 }
 
-async function start(): Promise<VerdictLogReceiver> {
-  const receiver = await startVerdictLogReceiver();
+async function start(
+  receiverOptions: VerdictLogReceiverOptions = {},
+): Promise<VerdictLogReceiver> {
+  const receiver = await startVerdictLogReceiver(receiverOptions);
   receivers.push(receiver);
   expect(receiver.url.startsWith("http://127.0.0.1:")).toBe(true);
   expect(receiver.url.endsWith("/v1/logs")).toBe(true);

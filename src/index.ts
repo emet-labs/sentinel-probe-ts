@@ -68,6 +68,7 @@ export {
   VERDICT_PAYLOAD_TYPE,
   type VerdictLogReceiver,
   type VerdictLogReceiverOptions,
+  type DecisionTimer,
 } from "./otlp/log-receiver";
 
 // Enforcement

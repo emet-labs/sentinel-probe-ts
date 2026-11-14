@@ -87,6 +87,18 @@ describe("Event Filter push", () => {
     expect(later[0]?.body.includes(Buffer.from(OTHER_KIND))).toBe(true);
     expect(later[0]?.body.includes(Buffer.from(SHIP_KIND))).toBe(false);
   });
+
+  it("keeps the held Filter when a reordered push carries an older epoch", async () => {
+    const receiver = await start();
+    const newer = await postFilter(receiver, filterOf(2n, [OTHER_KIND]));
+    expect(newer.status).toBe(200);
+    const held = requireFilter(receiver);
+    // The push is accepted on the wire, but the store refuses the regression.
+    const older = await postFilter(receiver, filterOf(1n, [SHIP_KIND]));
+    expect(older.status).toBe(200);
+    expect(receiver.filterStore().get()).toBe(held);
+    expect(receiver.filterStore().getEpoch()).toBe(2n);
+  });
 });
 
 function filterOf(epoch: bigint, eventKinds: string[]): EventFilter {

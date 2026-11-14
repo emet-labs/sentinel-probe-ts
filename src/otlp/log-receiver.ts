@@ -67,13 +67,34 @@ export interface VerdictLogReceiverOptions {
    * one and returns it from `filterStore()`.
    */
   filterStore?: FilterStore;
+  /**
+   * Arms the expiry of one decision wait. The receiver calls it once per wait,
+   * after the waiter is registered, with the request's remaining transport
+   * budget; `expire` fails that wait with `Error("timeout")`. The returned
+   * function disarms it. Defaults to a `setTimeout` for the budget in whole
+   * milliseconds. A test supplies its own to run without a wall clock.
+   */
+  decisionTimer?: DecisionTimer;
 }
+
+/** Arms a decision-wait expiry for `budgetNs` and returns its disarm function. */
+export type DecisionTimer = (
+  budgetNs: bigint,
+  expire: () => void,
+) => () => void;
 
 interface Waiter {
   resolve: (response: DecideResponse) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  disarm: () => void;
 }
+
+const defaultDecisionTimer: DecisionTimer = (budgetNs, expire) => {
+  const timer = setTimeout(expire, budgetMillis(budgetNs));
+  return () => {
+    clearTimeout(timer);
+  };
+};
 
 /**
  * Serve `POST /v1/logs` on `options.host` (default `127.0.0.1`).
@@ -93,6 +114,7 @@ export function startVerdictLogReceiver(
   const decisions = new Map<string, DecideResponse>();
   const decisionErrors = new Map<string, DecisionDecodeError>();
   const waiters = new Map<string, Set<Waiter>>();
+  const decisionTimer = options.decisionTimer ?? defaultDecisionTimer;
 
   const server = createServer((request, response) => {
     void handle(request, response, {
@@ -130,7 +152,13 @@ export function startVerdictLogReceiver(
           return filterStore;
         },
         decide(request) {
-          return decideFromLogs(request, decisions, decisionErrors, waiters);
+          return decideFromLogs(
+            request,
+            decisions,
+            decisionErrors,
+            waiters,
+            decisionTimer,
+          );
         },
         close: () => {
           failWaiters(waiters, new Error("log receiver closed"));
@@ -171,6 +199,8 @@ async function handle(
     const raw = await readBody(request);
     const bytes = encoding === "gzip" ? inflate(raw) : raw;
     const decoded = decodeAccepted(bytes);
+    // The store refuses an older or epoch-less Filter (see FilterStore), so a
+    // reordered or replayed push never downgrades the held one.
     for (const filter of decoded.filters) state.filterStore.set(filter);
     for (const verdict of decoded.verdicts) state.verdicts.push(verdict);
     for (const decision of decoded.decisions) storeDecision(state, decision);
@@ -189,31 +219,33 @@ function decideFromLogs(
   decisions: Map<string, DecideResponse>,
   decisionErrors: Map<string, DecisionDecodeError>,
   waiters: Map<string, Set<Waiter>>,
+  decisionTimer: DecisionTimer,
 ): Promise<DecideResponse> {
   const failed = decisionErrors.get(request.requestId);
   if (failed !== undefined) return Promise.reject(failed);
   const stored = decisions.get(request.requestId);
   if (stored !== undefined) return Promise.resolve(stored);
-  const millis = budgetMillis(
-    request.remainingTransportBudgetNanoseconds ?? 0n,
-  );
-  if (millis === 0) return Promise.reject(new Error("timeout"));
+  const budgetNs = request.remainingTransportBudgetNanoseconds ?? 0n;
+  if (budgetMillis(budgetNs) === 0) return Promise.reject(new Error("timeout"));
   return new Promise((resolve, reject) => {
-    const waiter: Waiter = {
-      resolve,
-      reject,
-      timer: setTimeout(() => {
-        const pending = waiters.get(request.requestId);
-        pending?.delete(waiter);
-        if (pending !== undefined && pending.size === 0) {
-          waiters.delete(request.requestId);
-        }
-        reject(new Error("timeout"));
-      }, millis),
-    };
+    const waiter: Waiter = { resolve, reject, disarm: () => undefined };
+    // Register before arming, so an expiry or answer delivered while the
+    // timer is armed finds the waiter.
     const pending = waiters.get(request.requestId) ?? new Set<Waiter>();
     pending.add(waiter);
     waiters.set(request.requestId, pending);
+    const disarm = decisionTimer(budgetNs, () => {
+      const current = waiters.get(request.requestId);
+      if (current === undefined || !current.delete(waiter)) return;
+      if (current.size === 0) waiters.delete(request.requestId);
+      reject(new Error("timeout"));
+    });
+    // An answer delivered while arming already released the waiter.
+    if (waiters.get(request.requestId)?.has(waiter) === true) {
+      waiter.disarm = disarm;
+    } else {
+      disarm();
+    }
   });
 }
 
@@ -224,7 +256,7 @@ function storeDecision(state: ReceiverState, response: DecideResponse): void {
   if (pending === undefined) return;
   state.waiters.delete(response.requestId);
   for (const waiter of pending) {
-    clearTimeout(waiter.timer);
+    waiter.disarm();
     waiter.resolve(response);
   }
 }
@@ -238,7 +270,7 @@ function rememberDecisionError(
   if (pending === undefined) return;
   state.waiters.delete(error.requestId);
   for (const waiter of pending) {
-    clearTimeout(waiter.timer);
+    waiter.disarm();
     waiter.reject(error);
   }
 }
@@ -246,7 +278,7 @@ function rememberDecisionError(
 function failWaiters(waiters: Map<string, Set<Waiter>>, error: Error): void {
   for (const pending of waiters.values()) {
     for (const waiter of pending) {
-      clearTimeout(waiter.timer);
+      waiter.disarm();
       waiter.reject(error);
     }
   }

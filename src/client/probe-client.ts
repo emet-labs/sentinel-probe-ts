@@ -44,10 +44,12 @@ export class ProbeClient {
   }
 
   /**
-   * Swap in a new EventFilter reference. Returns true if actually updated (epoch changed or first set).
+   * Swap in a new EventFilter reference. Returns true if actually updated (first set or a
+   * strictly newer epoch). An equal epoch is a no-op; an older or epoch-less Filter is
+   * refused and the held one kept (see FilterStore for the full epoch order).
    * Source of the new filter is out of scope for the SDK core: in v1 the filter is pushed
    * to the Probe (ADR-0006). The SDK exposes setFilter(filter) for the host to call when the
-   * push arrives; refreshOnEpoch is the guard that no-ops when the epoch is unchanged.
+   * push arrives; refreshOnEpoch is the guard that no-ops unless the epoch is newer.
    */
   setFilter(filter: EventFilter): boolean {
     return this.store.set(filter);

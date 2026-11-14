@@ -65,6 +65,19 @@ export type Clock =
     }
   | { kind: "wall"; now?: () => bigint };
 
+/**
+ * The harness's pinned clock: Observation Time one second after the review
+ * and producer instant (2023-11-14). `SENTINEL_DEMO_CLOCK=pinned` runs the
+ * presenter CLI on exactly these values (#491), so its Sequence Epochs,
+ * Verdicts and revisions are deterministic.
+ */
+export const HARNESS_PINNED_CLOCK = {
+  kind: "pinned",
+  observationNanos: 1_700_000_001_000_000_000n,
+  reviewNanos: 1_700_000_000_000_000_000n,
+  producerNanos: 1_700_000_000_000_000_000n,
+} as const satisfies Clock;
+
 export interface DriverConfig {
   repoRoot: string;
   peripheryBin: string;

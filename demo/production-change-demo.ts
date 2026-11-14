@@ -22,6 +22,11 @@
  * only that path: no figure is ever printed here. A discarded run is never
  * a mismatch. The method is `docs/demo/verdict-latency.md`.
  *
+ * The browser specs' opt-in hooks (#491), all off by default and refused
+ * with exit 2 before anything starts: `SENTINEL_DEMO_CLOCK=pinned` and
+ * `SENTINEL_DEMO_EVENTS_OUT` (`demo-hooks.ts`, `demo-events.ts`). Unset,
+ * every check and every line is today's.
+ *
  * Importing this module is inert: `main()` runs only when this file is the
  * entry point.
  */
@@ -64,6 +69,17 @@ import {
   type TimingHook,
   type VerdictItem,
 } from "./production-change-driver";
+import { demoEventSink, type DemoEventSink } from "./demo-events";
+import {
+  DemoHookRefused,
+  beat3Narration,
+  clockBanner,
+  demoHooksFromEnv,
+  heartbeatLine,
+  pinnedSkipLine,
+  wallOnlyChecks,
+  type DemoHooks,
+} from "./demo-hooks";
 import {
   assertWritable,
   timingFromEnv,
@@ -512,7 +528,12 @@ const shutdown = createShutdown(
   say,
 );
 
-async function run(options: Options, failures: string[]): Promise<void> {
+async function run(
+  options: Options,
+  failures: string[],
+  hooks: DemoHooks,
+  events: DemoEventSink,
+): Promise<void> {
   const expect = (what: string, ok: boolean): void => {
     if (!ok) {
       failures.push(what);
@@ -520,13 +541,18 @@ async function run(options: Options, failures: string[]): Promise<void> {
     }
   };
   const gate = options.unattended ? undefined : createEnterGate(process.stdin);
-  const pause = async (prompt: string): Promise<void> => {
+  const pause = async (prompt: string, beat: 1 | 2 | 3): Promise<void> => {
     if (gate === undefined) {
+      events.emit({ event: "prompt", beat });
       return;
     }
     say(prompt);
+    // Synchronous, between the prompt and the wait: an Enter written after
+    // this line cannot reach the gate before its waiter (#491).
+    events.emit({ event: "prompt", beat });
     await gate.wait();
   };
+  const checks = new Set(wallOnlyChecks(hooks));
 
   say(ADR_0019_DISCLAIMER);
   say();
@@ -534,7 +560,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
   const { host, port } = splitListen(listen);
   const timing = timingFromEnv(process.env, {
     unattended: options.unattended,
-    pinned: false,
+    pinned: hooks.clock.kind === "pinned",
     listenHost: host,
     repoRoot: REPO_ROOT,
     cwd: process.cwd(),
@@ -563,7 +589,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "utf8",
   );
 
-  const heartbeatMs = resolveHeartbeatMs({ clock: { kind: "wall" } });
+  const heartbeatMs = resolveHeartbeatMs({ clock: hooks.clock });
   if (timing !== undefined) {
     const out = timing.out;
     timingRun = {
@@ -581,7 +607,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     dashboardDir,
     store: options.store,
     listen,
-    clock: { kind: "wall" },
+    clock: hooks.clock,
     verdictWait: { attempts: 150, intervalMs: 200 },
     pidFile: process.env.SENTINEL_DEMO_PID_FILE,
     heartbeatMs,
@@ -604,7 +630,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
   say(
     `  ps -o pid,command -p ${[...s.pids().map(({ pid }) => pid), process.pid].join(",")}`,
   );
-  say(`  Store: ${options.store}; Observation Time: periphery's own clock.`);
+  say(clockBanner(hooks, options.store));
   say();
 
   const report = await bootstrap(s, contractText);
@@ -617,14 +643,14 @@ async function run(options: Options, failures: string[]): Promise<void> {
   for (const row of liveness) {
     say(`  Source ${row.application}: ${row.liveness}`);
   }
-  for (const mismatch of sourceMismatches(contract, liveness)) {
-    expect(`after bootstrap, ${mismatch}`, false);
+  if (checks.has("after-bootstrap-liveness")) {
+    for (const mismatch of sourceMismatches(contract, liveness)) {
+      expect(`after bootstrap, ${mismatch}`, false);
+    }
+  } else {
+    say(`  ${pinnedSkipLine("after-bootstrap-liveness")}`);
   }
-  say(
-    heartbeatMs > 0
-      ? `  Each role posts a completeness heartbeat every ${String(heartbeatMs / 1_000)} s, so running roles stay within-bound on the Sources page.`
-      : "  Heartbeats are off (SENTINEL_DEMO_HEARTBEAT_MS=0): sources show silent once a minute passes without completeness.",
-  );
+  say(heartbeatLine(hooks, heartbeatMs));
   say(
     "  Each role owns its Event ids, Sequence Epochs and completeness; the driver only sends each role a command and reads what the role reports.",
   );
@@ -635,12 +661,28 @@ async function run(options: Options, failures: string[]): Promise<void> {
   );
   say(`Open ${s.base}/verdicts (Sources: ${s.base}/sources)`);
   say();
+  events.emit({
+    event: "ready",
+    base: s.base,
+    verdicts_url: `${s.base}/verdicts`,
+    sources_url: `${s.base}/sources`,
+    pids: [
+      { name: "approval", pid: s.roles.approval.pid },
+      { name: "broker", pid: s.roles.broker.pid },
+      { name: "executor", pid: s.roles.executor.pid },
+      // A periphery with no pid is refused by the schema, never written as 0.
+      { name: "sentinel-periphery", pid: s.periphery.proc.pid ?? 0 },
+      { name: "driver", pid: process.pid },
+    ],
+    store: options.store,
+    clock: hooks.clock.kind,
+  });
 
   say("Beat 1 of 3: valid approval.");
   say(
     "  The approval service grants deploy image=payments:2 to service/payments; the executor runs exactly that, naming the approval as its cause. This epoch is the one the activation barrier covered, so the Verdict can be Authoritative.",
   );
-  await pause("Press Enter to run beat 1");
+  await pause("Press Enter to run beat 1", 1);
   const valid = await runValidBeat(s, timingHook);
   printBeat(valid);
   for (const mismatch of causalEdgeMismatches("beat 1", valid, contract)) {
@@ -653,21 +695,26 @@ async function run(options: Options, failures: string[]): Promise<void> {
   say(
     `  Producer time: the effect occurred in ${occurrence === undefined || !/^[0-9]+$/.test(occurrence) ? "(unknown)" : String(new Date(Number(BigInt(occurrence) / 1_000_000n)).getUTCFullYear())} (the role's own clock).`,
   );
-  for (const mismatch of occurrenceMismatches(occurrence, Date.now())) {
-    expect(mismatch, false);
+  if (checks.has("producer-time")) {
+    for (const mismatch of occurrenceMismatches(occurrence, Date.now())) {
+      expect(mismatch, false);
+    }
+  } else {
+    say(`  ${pinnedSkipLine("producer-time")}`);
   }
   expect("beat 1 is Satisfy", valid.verdict.outcome === "Satisfy");
   expect(
     "beat 1 is Authoritative",
     valid.verdict.authority === "Authoritative",
   );
+  emitBeat(events, 1, valid);
   say();
 
   say("Beat 2 of 3: wrong target.");
   say(
     "  The approval names service/payments; the executor deploys to service/billing and still names that approval. The witness is the executor's Event, its Binding, and its causal edge to an approval for a different Binding.",
   );
-  await pause("Press Enter to run beat 2");
+  await pause("Press Enter to run beat 2", 2);
   const wrongTarget = await runWrongTargetBeat(s, timingHook);
   printBeat(wrongTarget);
   for (const mismatch of causalEdgeMismatches(
@@ -682,18 +729,18 @@ async function run(options: Options, failures: string[]): Promise<void> {
     "beat 2 is Provisional",
     wrongTarget.verdict.authority === "Provisional",
   );
+  emitBeat(events, 2, wrongTarget);
   say();
 
   say("Beat 3 of 3: stop the approval service (crash before flush).");
-  say(
-    "  The executor asks the approval role over HTTP. The approval role declares sequence 1 on a new epoch and is killed before it delivers the Event or replies. The executor's request fails, and it proceeds with no approval reference. This is a crash before flush, not silence detection: the killed role going silent on the Sources page a minute later is liveness, not a Verdict input (#455). The Verdict page names the open Watermark under Uncertainty, and the Sources page marks it open.",
-  );
-  await pause("Press Enter to run beat 3");
+  say(beat3Narration(hooks));
+  await pause("Press Enter to run beat 3", 3);
   const { approval } = s.roles;
   const stopBeat = await runStopApprovalBeat(
     s,
     {
       approvalDeclared: (pid, declared) => {
+        events.emit({ event: "approval-declared", pid });
         say(
           `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
         );
@@ -708,6 +755,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
         if (gate === undefined) {
           approval.proc.kill("SIGKILL");
           await approval.exited;
+          events.emit({ event: "approval-exited", pid: approval.pid });
           return;
         }
         await Promise.race([
@@ -719,6 +767,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
         ]);
         gate.cancel();
         say(`  pid ${String(approval.pid)} has exited.`);
+        events.emit({ event: "approval-exited", pid: approval.pid });
       },
     },
     timingHook,
@@ -735,6 +784,7 @@ async function run(options: Options, failures: string[]): Promise<void> {
     stopBeat.approvalRefusedPosts === 0,
   );
   expect("beat 3 is Provisional", stopBeat.verdict.authority === "Provisional");
+  emitBeat(events, 3, stopBeat);
   say();
 
   say("Re-reading the three Verdicts by id:");
@@ -775,13 +825,20 @@ async function run(options: Options, failures: string[]): Promise<void> {
       status.refusedPosts === 0,
     );
   }
-  if (options.unattended && heartbeatMs === 0) {
+  if (options.unattended && !checks.has("heartbeat-interval")) {
+    say();
+    say(pinnedSkipLine("heartbeat-interval"));
+  } else if (options.unattended && heartbeatMs === 0) {
     say();
     say(
       "Heartbeat check: skipped, because heartbeats are off (SENTINEL_DEMO_HEARTBEAT_MS=0); the #550 interplay was not measured.",
     );
   }
-  if (options.unattended && heartbeatMs > 0) {
+  if (
+    options.unattended &&
+    heartbeatMs > 0 &&
+    checks.has("heartbeat-interval")
+  ) {
     say();
     say(
       `Heartbeat check: waiting ${String((heartbeatMs + 2_000) / 1_000)} s for at least one heartbeat from each live role...`,
@@ -816,6 +873,27 @@ async function run(options: Options, failures: string[]): Promise<void> {
   gate?.close();
 }
 
+/**
+ * The `beat` event: the Verdict's id and page, and for beats 1 and 2 the
+ * approval Event the effect named. Written after the beat's own checks, so a
+ * MISMATCH line for the beat is already on stdout when a spec reads it.
+ */
+function emitBeat(
+  events: DemoEventSink,
+  beat: 1 | 2 | 3,
+  result: BeatResult,
+): void {
+  events.emit({
+    event: "beat",
+    beat,
+    verdict_id: result.verdict.id,
+    url: result.url,
+    ...(beat === 3
+      ? {}
+      : { approval_event_id: String(result.approvalEventId) }),
+  });
+}
+
 async function main(argv: string[]): Promise<void> {
   const parsed = parseOptions(argv);
   if (parsed === "help") {
@@ -824,6 +902,19 @@ async function main(argv: string[]): Promise<void> {
     );
     return;
   }
+  let hooks: DemoHooks;
+  try {
+    hooks = demoHooksFromEnv(process.env);
+  } catch (error) {
+    if (error instanceof DemoHookRefused) {
+      say(`demo: ${error.message}`);
+      process.exit(2);
+    }
+    throw error;
+  }
+  const events = demoEventSink(hooks.events, (path, text) => {
+    appendFileSync(path, text);
+  });
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
       void shutdown(signalExitCode(signal, parsed.unattended));
@@ -835,7 +926,7 @@ async function main(argv: string[]): Promise<void> {
   const failures: string[] = [];
   let threw = false;
   try {
-    await run(parsed, failures);
+    await run(parsed, failures, hooks, events);
   } catch (error) {
     threw = true;
     say(`demo: ${error instanceof Error ? error.message : String(error)}`);
@@ -864,6 +955,16 @@ async function main(argv: string[]): Promise<void> {
     }
   }
   say("Ctrl-C to stop; rerun `just demo` to reset (new database).");
+  if (hooks.events !== null) {
+    events.emit({ event: "done" });
+    // Parent-death guard, under the events hook only: the browser specs hold
+    // stdin open, so a dying Playwright worker closes it and the demo stops
+    // as on Ctrl-C. Unset, nothing reads stdin after this line.
+    process.stdin.once("end", () => {
+      void shutdown(0);
+    });
+    process.stdin.resume();
+  }
   // The child processes keep the event loop alive until a signal arrives.
 }
 

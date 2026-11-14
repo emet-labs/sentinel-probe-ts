@@ -144,7 +144,7 @@ function parse(path: string): unknown {
 function loadSuite(): z.infer<typeof suiteSchema> {
   const manifest = z
     .object({
-      format_version: z.literal("1.3.0"),
+      format_version: z.literal("1.4.0"),
       suites: z.array(z.object({ kind: z.string(), path: z.string() })),
       malformed: z.array(z.unknown()),
     })

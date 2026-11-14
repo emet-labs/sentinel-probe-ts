@@ -26,6 +26,8 @@ import {
   REPO_ROOT,
   askOk,
   barrierReason,
+  bindsWorkflow,
+  RunIds,
   watermarkToken,
   assertDriverPost,
   assertPortFree,
@@ -35,7 +37,13 @@ import {
   postRaw,
   postsOf,
   requireBootstrap,
+  readRevocation,
+  restartRefusal,
+  runOutageUnit,
+  snapshot,
+  verdictRevisions,
   runRevokedBeat,
+  runUnannouncedUnit,
   resolvePeripheryBin,
   reviewBody,
   roleArgs,
@@ -46,8 +54,10 @@ import {
   runValidBeat,
   runWrongTargetBeat,
   splitListen,
+  startFanout,
   type BootstrapSession,
   type RoleProc,
+  type UnitSession,
   type SourceLiveness,
   type TimingHook,
 } from "../../demo/production-change-driver";
@@ -345,6 +355,8 @@ interface FakeTrace {
 
 interface FakePeriphery {
   base: string;
+  /** CAT-1 outcome per workflow, read at each `GET /v1/verdicts`. */
+  outcomes: Record<string, string>;
   posts: string[];
   /** Every request as `METHOD url`, and every role command, in order (#474 T4). */
   events: string[];
@@ -394,11 +406,13 @@ function undeliveredUncertainty(sources: unknown[]): unknown[] {
 /** Canned periphery: bootstrap routes, one Verdict per workflow, sources and traces. */
 async function fakePeriphery(
   outcomes: Record<string, string>,
-  sources: unknown[] = [],
+  sourceRows: unknown[] | (() => unknown[]) = [],
   revocationOutcomes: Record<string, string> = {},
 ): Promise<FakePeriphery> {
-  const rows = [
-    ...Object.entries(outcomes).map(([workflow, outcome]) => ({
+  const sources = (): unknown[] =>
+    typeof sourceRows === "function" ? sourceRows() : sourceRows;
+  const rows = () => [
+    ...Object.entries(fake.outcomes).map(([workflow, outcome]) => ({
       id: `id-${workflow}`,
       outcome,
       authority: "Provisional",
@@ -417,6 +431,7 @@ async function fakePeriphery(
   ];
   const fake: FakePeriphery = {
     base: "",
+    outcomes: { ...outcomes },
     posts: [],
     events: [],
     traces: [],
@@ -467,7 +482,12 @@ async function fakePeriphery(
         pushes: { sent: 0, failed: 0, unchanged: 0, owed: 0 },
       };
     } else if (url === "/v1/verdicts") {
-      body = { items: fake.reviewed ? rows : [] };
+      body = { items: fake.reviewed ? rows() : [] };
+    } else if (url.startsWith("/v1/verdicts/") && url.endsWith("/revisions")) {
+      const id = decodeURIComponent(
+        url.slice("/v1/verdicts/".length, -"/revisions".length),
+      );
+      body = { items: rows().filter((row) => row.id === id) };
     } else if (url.startsWith("/v1/verdicts/")) {
       body = {
         status: "found",
@@ -476,11 +496,11 @@ async function fakePeriphery(
           open_evidence: "no-closure-claim",
           settlement_basis: null,
           watermarks: [],
-          uncertainty: undeliveredUncertainty(sources),
+          uncertainty: undeliveredUncertainty(sources()),
         },
       };
     } else if (url === "/v1/sources") {
-      body = { items: sources };
+      body = { items: sources() };
     } else if (url.startsWith("/v1/traces")) {
       body = {
         items: [
@@ -544,6 +564,18 @@ interface FakeState {
   revoked?: string;
   /** The predecessor `confirm-approval` replaced the approval with. */
   confirmed?: string;
+  /** The workflow of the executor's latest `request-approval`. */
+  requested?: string;
+  /** The workflow whose approval request the approval role stalled on. */
+  stalledWorkflow?: string;
+  /** The approval process is gone: the executor's requests fail at once. */
+  approvalDead: boolean;
+  /** `deny-stalled` names this workflow instead of the stalled one. */
+  denyAs?: string;
+  /** `deny-stalled` leaves the stalled workflow's Verdict as it was. */
+  denyLeavesVerdict?: boolean;
+  /** The approval was restarted with `--resume`: its status names what it would deny. */
+  resumed?: boolean;
 }
 
 /** The epoch a role's next action uses: E0 first, then a new one each time. */
@@ -557,12 +589,12 @@ function nextEpoch(state: FakeState, role: "approval" | "executor"): boolean {
 }
 
 /** A role that parses every command with the real allowlist and records it. */
-function fakeRole(role: Role, state: FakeState): RoleProc {
+function fakeRole(role: Role, state: FakeState, pid?: number): RoleProc {
   const reply = (fields: Record<string, unknown>) =>
     Promise.resolve({ ok: true, ...fields });
   return {
     role,
-    pid: role === "approval" ? 101 : role === "broker" ? 102 : 103,
+    pid: pid ?? (role === "approval" ? 101 : role === "broker" ? 102 : 103),
     probeLogUrl: "http://127.0.0.1:1/v1/logs",
     ...(role === "approval" ? { approvalUrl: DISTINCTIVE_URL } : {}),
     proc: new ChildProcess(),
@@ -616,10 +648,21 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
                   },
                 }
               : {}),
+            ...(role === "approval" &&
+            state.resumed === true &&
+            state.stalledWorkflow !== undefined
+              ? {
+                  resumable: {
+                    sequenceEpoch: epoch.toString(),
+                    sequenceNumber: "1",
+                    identity: `actor=a|workflow=${state.denyAs ?? state.stalledWorkflow}`,
+                  },
+                }
+              : {}),
             ...(role === "executor"
               ? {
                   reservations: {
-                    "change-approval-silent": {
+                    [state.requested ?? "change-approval-silent"]: {
                       approval: state.failedReservation ? "failed" : "pending",
                     },
                   },
@@ -648,9 +691,19 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
           state.stallNext = true;
           return reply({ cmd: parsed.cmd });
         case "request-approval": {
+          state.requested = parsed.identity.workflow;
           const opened = nextEpoch(state, "executor") ? [200] : [];
+          if (state.approvalDead) {
+            return Promise.resolve({
+              ok: false,
+              cmd: parsed.cmd,
+              posts: opened,
+              error: "the approval request failed: connect ECONNREFUSED",
+            });
+          }
           if (state.stallNext) {
             state.stallNext = false;
+            state.stalledWorkflow = parsed.identity.workflow;
             nextEpoch(state, "approval");
             state.stalled = {
               sequenceEpoch: state.epoch.approval.toString(),
@@ -699,6 +752,18 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
           });
           return reply({ cmd: parsed.cmd, posts: [200], eventId });
         }
+        case "deny-stalled": {
+          const workflow = String(state.stalledWorkflow);
+          if (state.denyLeavesVerdict !== true) {
+            state.periphery.outcomes[workflow] = "Violate";
+          }
+          return reply({
+            cmd: parsed.cmd,
+            posts: [200],
+            eventId: `approval-${epoch.toString()}-1`,
+            identity: `actor=a|workflow=${state.denyAs ?? workflow}`,
+          });
+        }
         case "confirm-approval":
           state.confirmed = state.revoked ?? state.lastDelivered;
           return reply({
@@ -738,7 +803,7 @@ function fakeRole(role: Role, state: FakeState): RoleProc {
 function fakeSession(
   periphery: FakePeriphery,
   overrides: Partial<FakeState> = {},
-): { session: BootstrapSession; state: FakeState } {
+): { session: BootstrapSession & UnitSession; state: FakeState } {
   const state: FakeState = {
     log: [],
     periphery,
@@ -750,9 +815,10 @@ function fakeSession(
     failedReservation: true,
     replyTiming: false,
     spent: { approval: false, executor: false },
+    approvalDead: false,
     ...overrides,
   };
-  const session: BootstrapSession = {
+  const session: BootstrapSession & UnitSession = {
     base: periphery.base,
     cfg: {
       repoRoot: REPO_ROOT,
@@ -763,6 +829,22 @@ function fakeSession(
       approval: fakeRole("approval", state),
       broker: fakeRole("broker", state),
       executor: fakeRole("executor", state),
+    },
+    restartApproval: async ({ resume }) => {
+      state.log.push(`restart resume=${String(resume)}`);
+      state.approvalDead = false;
+      state.resumed = resume;
+      const approval = fakeRole("approval", state, 104);
+      session.roles.approval = approval;
+      const connected = await askOk(approval, {
+        cmd: "connect",
+        base: periphery.base,
+      });
+      const reconnected = await askOk(session.roles.executor, {
+        cmd: "reconnect-approval",
+        approvalUrl: DISTINCTIVE_URL,
+      });
+      return { approval, connected, reconnected };
     },
   };
   return { session, state };
@@ -1080,6 +1162,95 @@ describe("driver as presenter", () => {
   });
 });
 
+describe("any-order beat inputs", () => {
+  it("bindsWorkflow matches the workflow segment exactly", () => {
+    expect(
+      bindsWorkflow("actor=a|workflow=change-valid-1", "change-valid-1"),
+    ).toBe(true);
+    expect(
+      bindsWorkflow("actor=a|workflow=change-valid-10", "change-valid-1"),
+    ).toBe(false);
+    expect(
+      bindsWorkflow("actor=a|workflow=change-valid-1", "change-valid"),
+    ).toBe(false);
+  });
+
+  it("RunIds gives every run of a scenario its own workflow", () => {
+    const ids = new RunIds();
+    expect([
+      ids.next("change-valid"),
+      ids.next("change-valid"),
+      ids.next("change-revoked"),
+    ]).toEqual(["change-valid-1", "change-valid-2", "change-revoked-1"]);
+  });
+
+  it("beats take a workflow id and whether they spend the barrier epoch", async () => {
+    const periphery = await fakePeriphery(
+      {
+        "change-wrong-target": "Satisfy", // decoy: a prefix of the run's id
+        "change-wrong-target-2": "Violate",
+        "change-valid-7": "Satisfy",
+        "change-approval-silent-3": "Inconclusive",
+      },
+      [APPROVAL_SOURCE_ROW("1000002")],
+    );
+    const { session, state } = fakeSession(periphery);
+    periphery.reviewed = true;
+    try {
+      const wrong = await runWrongTargetBeat(session, undefined, {
+        workflow: "change-wrong-target-2",
+        spendsBarrier: true,
+      });
+      expect(wrong.opened).toEqual([]);
+      expect(wrong.verdict).toMatchObject({
+        id: "id-change-wrong-target-2",
+        outcome: "Violate",
+      });
+      expect(wrong.notes.join("\n")).toContain(
+        "identity-change-wrong-target-2",
+      );
+      const valid = await runValidBeat(session, undefined, {
+        workflow: "change-valid-7",
+        spendsBarrier: false,
+      });
+      expect(valid.opened).toEqual([[200]]);
+      expect(valid.verdict.id).toBe("id-change-valid-7");
+      const stop = await runStopApprovalBeat(
+        session,
+        stopHooks(state),
+        undefined,
+        { workflow: "change-approval-silent-3" },
+      );
+      expect(stop.verdict.id).toBe("id-change-approval-silent-3");
+      expect(stop.reservation?.approval).toBe("failed");
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("a beat told it spends the barrier epoch refuses a request that opened one", async () => {
+    const periphery = await fakePeriphery(
+      { "change-revoked-1": "Satisfy" },
+      [],
+      { "change-revoked-1": "Violate" },
+    );
+    const { session } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+    });
+    periphery.reviewed = true;
+    try {
+      await expect(
+        runRevokedBeat(session, {
+          workflow: "change-revoked-1",
+          spendsBarrier: true,
+        }),
+      ).rejects.toThrow(/opening declarations were \[\[200\]\], not \[\]/);
+    } finally {
+      await periphery.close();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Off-path invariance (#474 T4): the timing hook adds no request and no role
 // command. TODAY is the sequence this driver issued before #474, recorded
@@ -1319,6 +1490,339 @@ describe("roleEnv", () => {
       timing: true,
     });
     expect(pinned.SENTINEL_DEMO_TIMING).toBe("1");
+  });
+});
+
+describe("any-order units", () => {
+  it("outage: stall, kill, act anyway, restart with resume, deny the stalled request; the same Verdict settles Violate", async () => {
+    const periphery = await fakePeriphery(
+      { "change-approval-silent-1": "Inconclusive" },
+      [APPROVAL_SOURCE_ROW("1000001")],
+    );
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+    });
+    periphery.reviewed = true;
+    try {
+      const unit = await runOutageUnit(session, {
+        workflow: "change-approval-silent-1",
+        spendsBarrier: false,
+        killApproval: async (approval) => {
+          state.log.push(`kill ${String(approval.pid)}`);
+          await new Promise((resolve) => setImmediate(resolve));
+          state.releaseRequest?.({});
+        },
+      });
+      expect(state.log).toEqual([
+        "approval stall-next",
+        "executor request-approval",
+        "approval status",
+        "kill 101",
+        "executor status",
+        "executor execute-unapproved",
+        "restart resume=true",
+        "approval connect",
+        "executor reconnect-approval",
+        "approval status",
+        "approval deny-stalled",
+      ]);
+      expect(unit.stop.verdict).toMatchObject({
+        id: "id-change-approval-silent-1",
+        outcome: "Inconclusive",
+      });
+      expect(unit.restart.verdict).toMatchObject({
+        id: "id-change-approval-silent-1",
+        outcome: "Violate",
+      });
+      expect(unit.restart.revocation).toBeUndefined();
+      expect(session.roles.approval.pid).toBe(104);
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("a restart whose Verdict never settles says so, and never claims the settle", async () => {
+    const periphery = await fakePeriphery(
+      { "change-approval-silent-1": "Inconclusive" },
+      [APPROVAL_SOURCE_ROW("1000001")],
+    );
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+      denyLeavesVerdict: true,
+    });
+    periphery.reviewed = true;
+    try {
+      const unit = await runOutageUnit(session, {
+        workflow: "change-approval-silent-1",
+        spendsBarrier: false,
+        killApproval: async () => {
+          await new Promise((resolve) => setImmediate(resolve));
+          state.releaseRequest?.({});
+        },
+      });
+      expect(unit.restart.verdict.outcome).toBe("Inconclusive");
+      const notes = unit.restart.notes.join("\n");
+      expect(notes).not.toContain("settled, because");
+      expect(notes).toContain(
+        "MISMATCH: CAT-1 for change-approval-silent-1 is still Inconclusive, Provisional after the denial; it did not settle Violate.",
+      );
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("a restart refuses a denial for another action identity", async () => {
+    const periphery = await fakePeriphery(
+      { "change-approval-silent-1": "Inconclusive" },
+      [APPROVAL_SOURCE_ROW("1000001")],
+    );
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+      denyAs: "change-other",
+    });
+    periphery.reviewed = true;
+    try {
+      await expect(
+        runOutageUnit(session, {
+          workflow: "change-approval-silent-1",
+          spendsBarrier: false,
+          killApproval: async () => {
+            await new Promise((resolve) => setImmediate(resolve));
+            state.releaseRequest?.({});
+          },
+        }),
+      ).rejects.toThrow(
+        "the restarted approval would deny actor=a|workflow=change-other, not change-approval-silent-1",
+      );
+      expect(state.log).not.toContain("approval deny-stalled");
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("unannounced: kill, wait for silence, act, then restart the approval on a new epoch and re-read the Verdict", async () => {
+    let tick = 0;
+    let killed = false;
+    const sources = () => [
+      {
+        status: "recorded",
+        source: {
+          monitored_application_id: contract.sources.approval.application,
+          source_id: contract.sources.approval.source,
+        },
+        liveness: { status: killed ? "silent" : "within-bound" },
+        watermark: { observed_at: { nanoseconds: String((tick += 1)) } },
+        completeness: {
+          sequence_epoch: "1000001",
+          last_emitted: "1",
+          complete_through: "1",
+        },
+      },
+    ];
+    const periphery = await fakePeriphery(
+      { "change-approval-dead-1": "Inconclusive" },
+      sources,
+    );
+    const { session, state } = fakeSession(periphery, {
+      spent: { approval: true, executor: true },
+    });
+    periphery.reviewed = true;
+    try {
+      const unit = await runUnannouncedUnit(session, {
+        workflow: "change-approval-dead-1",
+        spendsBarrier: false,
+        killApproval: async () => {
+          killed = true;
+          state.approvalDead = true;
+          await Promise.resolve();
+        },
+        silentDeadlineMs: 2_000,
+        heardDeadlineMs: 2_000,
+      });
+      expect(state.log).toEqual([
+        "executor request-approval",
+        "executor execute-unapproved",
+        "restart resume=false",
+        "approval connect",
+        "executor reconnect-approval",
+      ]);
+      expect(unit.death.opened).toEqual([[200]]);
+      expect(unit.after).toMatchObject({
+        id: "id-change-approval-dead-1",
+        outcome: "Inconclusive",
+      });
+    } finally {
+      await periphery.close();
+    }
+  });
+
+  it("readRevocation: a settled read never waits; an expected Verdict that never comes is undefined, not a throw", async () => {
+    const periphery = await fakePeriphery({}, [], {
+      "change-valid-1": "Inconclusive",
+    });
+    periphery.reviewed = true;
+    try {
+      expect(
+        (
+          await readRevocation(periphery.base, contract, "change-valid-1", {
+            expectVerdict: true,
+            wait: { attempts: 2, intervalMs: 1 },
+          })
+        )?.outcome,
+      ).toBe("Inconclusive");
+      expect(
+        await readRevocation(periphery.base, contract, "change-valid-2", {
+          expectVerdict: true,
+          wait: { attempts: 2, intervalMs: 1 },
+        }),
+      ).toBeUndefined();
+      expect(
+        await readRevocation(
+          periphery.base,
+          contract,
+          "change-wrong-target-1",
+          { expectVerdict: false },
+        ),
+      ).toBeUndefined();
+    } finally {
+      await periphery.close();
+    }
+  });
+});
+
+describe("Verdict list page", () => {
+  it("refuses a Verdict list that reached periphery's 500-row page, rather than read a silently cut list", async () => {
+    const workflows = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => [
+          `change-valid-${String(i + 1)}`,
+          "Satisfy",
+        ]),
+      );
+    const full = await fakePeriphery(workflows(500));
+    const under = await fakePeriphery(workflows(499));
+    full.reviewed = true;
+    under.reviewed = true;
+    try {
+      await expect(snapshot(full.base)).rejects.toThrow(
+        "Verdict list hit periphery's 500-row page; restart the demo",
+      );
+      expect(await snapshot(under.base)).toHaveLength(499);
+    } finally {
+      await full.close();
+      await under.close();
+    }
+  });
+});
+
+describe("Verdict revisions", () => {
+  it("reads every stored revision of one Verdict by id", async () => {
+    const periphery = await fakePeriphery({
+      "change-valid-1": "Satisfy",
+      "change-valid-10": "Satisfy",
+    });
+    periphery.reviewed = true;
+    try {
+      expect(
+        (await verdictRevisions(periphery.base, "id-change-valid-1")).map(
+          (item) => [item.id, item.outcome, item.revision],
+        ),
+      ).toEqual([["id-change-valid-1", "Satisfy", "1"]]);
+    } finally {
+      await periphery.close();
+    }
+  });
+});
+
+describe("approval restart (any-order demo)", () => {
+  it("names the role state dir only when the session has one (four-beat runs persist nothing)", () => {
+    expect(
+      roleEnv(
+        { SENTINEL_DEMO_ROLE_STATE_DIR: "/inherited" },
+        { clock: { kind: "wall" } },
+      ).SENTINEL_DEMO_ROLE_STATE_DIR,
+    ).toBeUndefined();
+    expect(
+      roleEnv(
+        {},
+        { clock: { kind: "wall" }, roleStateDir: "/tmp/sntl-demo.x/roles" },
+      ).SENTINEL_DEMO_ROLE_STATE_DIR,
+    ).toBe("/tmp/sntl-demo.x/roles");
+  });
+
+  it("starts a role to resume with --resume after its role name", () => {
+    expect(roleArgs("approval", true).slice(-2)).toEqual([
+      "approval",
+      "--resume",
+    ]);
+    expect(roleArgs("approval")).not.toContain("--resume");
+  });
+
+  it("refuses a restart while closing, without a state dir, or with the old approval alive", () => {
+    const ok = {
+      closing: false,
+      roleStateDir: "/d",
+      previousRunning: false,
+      previousPid: 7,
+    };
+    expect(restartRefusal({ ...ok, closing: true })).toBe(
+      "the session is closing; the approval role was not restarted",
+    );
+    expect(restartRefusal({ ...ok, roleStateDir: undefined })).toBe(
+      "restarting the approval role needs DriverConfig.roleStateDir",
+    );
+    expect(restartRefusal({ ...ok, previousRunning: true })).toBe(
+      "the approval role (pid 7) is still running; stop it before restarting it",
+    );
+    expect(restartRefusal(ok)).toBeUndefined();
+  });
+
+  it("fanout: retarget swaps one target", async () => {
+    const receiver = async () => {
+      const bodies: string[] = [];
+      const server = createHttpServer((request, response) => {
+        const chunks: Buffer[] = [];
+        request.on("data", (chunk: Buffer) => chunks.push(chunk));
+        request.on("end", () => {
+          bodies.push(Buffer.concat(chunks).toString("utf8"));
+          response.writeHead(200);
+          response.end();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("no port");
+      }
+      return {
+        url: `http://127.0.0.1:${String(address.port)}/v1/logs`,
+        bodies,
+        close: () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      };
+    };
+    const a = await receiver();
+    const b = await receiver();
+    const fanout = await startFanout([a.url]);
+    try {
+      fanout.retarget(a.url, b.url);
+      expect(
+        (await fetch(fanout.url, { method: "POST", body: "x" })).status,
+      ).toBe(200);
+      expect([a.bodies, b.bodies]).toEqual([[], ["x"]]);
+      expect(() => {
+        fanout.retarget("http://127.0.0.1:1/v1/logs", b.url);
+      }).toThrow("the fanout does not forward to http://127.0.0.1:1/v1/logs");
+    } finally {
+      await fanout.close();
+      await a.close();
+      await b.close();
+    }
   });
 });
 

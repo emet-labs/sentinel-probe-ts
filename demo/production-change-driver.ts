@@ -13,15 +13,26 @@
  * number, Sequence Epoch, completeness signal and exported Event comes from
  * a role process. The driver itself POSTs only to Candidates, review,
  * `advance-readiness` and `decide` ({@link DRIVER_POST_PATHS}).
+ *
+ * Beats take a workflow id and whether they spend the barrier epoch, so a
+ * scenario can run in any position (any-order demo); the defaults are the
+ * four-beat demo's.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluationSettled } from "./evaluation-queue";
 import { heartbeatInterval } from "./role-env";
+import { ROLE_STATE_DIR_ENV, roleStatePath } from "./role-state";
 import {
   classify,
   readReplyTiming,
@@ -113,6 +124,12 @@ export interface DriverConfig {
    * inherited `SENTINEL_LIVENESS_*` values, or periphery's defaults.
    */
   liveness?: { activeMs: number; idleMs?: number; tickMs: number };
+  /**
+   * Where each role saves its state (`SENTINEL_DEMO_ROLE_STATE_DIR`), so the
+   * approval role can be restarted, resumed or fresh (any-order demo).
+   * Omitted, the roles persist nothing: the four-beat demo.
+   */
+  roleStateDir?: string;
 }
 
 /** 0 on the pinned clock; otherwise `SENTINEL_DEMO_HEARTBEAT_MS` (15 s default). */
@@ -240,10 +257,12 @@ export function peripheryEnv(
  * time by accident (AC5); `pinned` sets it. `SENTINEL_DEMO_HEARTBEAT_MS` is
  * always set explicitly. `SENTINEL_DEMO_TIMING` is `1` only when
  * `cfg.timing` is on; otherwise an inherited value is deleted (#474).
+ * `SENTINEL_DEMO_ROLE_STATE_DIR` is set only when `cfg.roleStateDir` is;
+ * otherwise an inherited value is deleted.
  */
 export function roleEnv(
   base: NodeJS.ProcessEnv,
-  cfg: Pick<DriverConfig, "clock" | "heartbeatMs" | "timing">,
+  cfg: Pick<DriverConfig, "clock" | "heartbeatMs" | "timing" | "roleStateDir">,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...base,
@@ -259,16 +278,29 @@ export function roleEnv(
   } else {
     delete env.SENTINEL_DEMO_TIMING;
   }
+  if (cfg.roleStateDir !== undefined) {
+    env[ROLE_STATE_DIR_ENV] = cfg.roleStateDir;
+  } else {
+    delete env[ROLE_STATE_DIR_ENV];
+  }
   return env;
 }
 
 /**
  * The `bun` argv for one role. `--preload` resolves the generated tree's
  * `@bufbuild/protobuf` imports (see `generated-resolver.ts`); `--no-install`
- * keeps a missing package an error instead of a network fetch.
+ * keeps a missing package an error instead of a network fetch. `resume`
+ * appends `--resume`: the role reopens the epoch its saved state stalled on.
  */
-export function roleArgs(role: Role): string[] {
-  return ["--no-install", "--preload", RESOLVER_PATH, APP_PATH, role];
+export function roleArgs(role: Role, resume = false): string[] {
+  return [
+    "--no-install",
+    "--preload",
+    RESOLVER_PATH,
+    APP_PATH,
+    role,
+    ...(resume ? ["--resume"] : []),
+  ];
 }
 
 /** The review body. The BigInt digits are spliced in, never rounded. */
@@ -382,11 +414,21 @@ function exitedPromise(proc: ChildProcess): Promise<void> {
   });
 }
 
+/**
+ * Spawns one role and waits for its ready line. `onSpawn` sees the process
+ * right after spawn, before the ready line, so a caller can stop a start
+ * still in flight.
+ */
 export async function startRole(
   role: Role,
-  options: { pidFile?: string; env?: NodeJS.ProcessEnv } = {},
+  options: {
+    pidFile?: string;
+    env?: NodeJS.ProcessEnv;
+    resume?: boolean;
+    onSpawn?: (proc: ChildProcess) => void;
+  } = {},
 ): Promise<RoleProc> {
-  const proc = spawn("bun", roleArgs(role), {
+  const proc = spawn("bun", roleArgs(role, options.resume ?? false), {
     cwd: SDK_ROOT,
     env: options.env ?? process.env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -394,6 +436,7 @@ export async function startRole(
   if (proc.pid !== undefined) {
     recordPid(options.pidFile, proc.pid, `production-change-app.ts ${role}`);
   }
+  options.onSpawn?.(proc);
   // A write to a killed role raises EPIPE on stdin; the exit handler below is
   // what reports the failure.
   proc.stdin?.on("error", () => undefined);
@@ -550,11 +593,14 @@ class LineQueue {
 
 export interface Fanout {
   url: string;
+  /** Forwards to `to` instead of `from`: a restarted role's new receiver. */
+  retarget(from: string, to: string): void;
   close(): Promise<void>;
 }
 
 /** One loopback OTLP log receiver that forwards to every role's receiver. */
-export function startFanout(targets: string[]): Promise<Fanout> {
+export function startFanout(initial: string[]): Promise<Fanout> {
+  const targets = [...initial];
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => {
@@ -594,6 +640,13 @@ export function startFanout(targets: string[]): Promise<Fanout> {
       }
       resolve({
         url: `http://127.0.0.1:${String(address.port)}/v1/logs`,
+        retarget: (from, to) => {
+          const index = targets.indexOf(from);
+          if (index < 0) {
+            throw new DriverError(`the fanout does not forward to ${from}`);
+          }
+          targets[index] = to;
+        },
         close: () =>
           new Promise((done) => {
             server.close(() => done());
@@ -683,18 +736,54 @@ export async function stop(proc: ChildProcess): Promise<void> {
   });
 }
 
-function running(proc: ChildProcess): boolean {
+/** Whether the process has neither exited nor been killed by a signal. */
+export function isRunning(proc: ChildProcess): boolean {
   return proc.exitCode === null && proc.signalCode === null;
 }
 
+/** What {@link Session.restartApproval} started and what the roles replied. */
+export interface RestartedApproval {
+  approval: RoleProc;
+  /** The new approval role's `connect` reply. */
+  connected: Record<string, unknown>;
+  /** The executor's `reconnect-approval` reply. */
+  reconnected: Record<string, unknown>;
+}
+
+/** A {@link BeatSession} that can restart the approval role (any-order demo). */
+export interface UnitSession extends BeatSession {
+  restartApproval(options: { resume: boolean }): Promise<RestartedApproval>;
+}
+
+/** Why the approval role cannot be restarted now, or undefined when it can. */
+export function restartRefusal(state: {
+  closing: boolean;
+  roleStateDir: string | undefined;
+  previousRunning: boolean;
+  previousPid: number;
+}): string | undefined {
+  if (state.closing) {
+    return "the session is closing; the approval role was not restarted";
+  }
+  if (state.roleStateDir === undefined) {
+    return "restarting the approval role needs DriverConfig.roleStateDir";
+  }
+  if (state.previousRunning) {
+    return `the approval role (pid ${String(state.previousPid)}) is still running; stop it before restarting it`;
+  }
+  return undefined;
+}
+
 /** One run: three roles, the fanout and periphery. */
-export class Session {
+export class Session implements UnitSession {
   readonly roles: { approval: RoleProc; broker: RoleProc; executor: RoleProc };
   readonly fanout: Fanout;
   readonly cfg: DriverConfig;
   periphery: Running;
   logs: string[];
   private closing: Promise<void> | undefined;
+  /** An approval role spawned by a restart that has not become ready yet. */
+  private restarting: ChildProcess | undefined;
 
   private constructor(
     cfg: DriverConfig,
@@ -718,6 +807,12 @@ export class Session {
   static async start(cfg: DriverConfig): Promise<Session> {
     const started: RoleProc[] = [];
     let fanout: Fanout | undefined;
+    if (cfg.roleStateDir !== undefined) {
+      // A stale state file must never seed a first start.
+      for (const role of ROLES) {
+        rmSync(roleStatePath(cfg.roleStateDir, role), { force: true });
+      }
+    }
     try {
       for (const role of ["approval", "broker", "executor"] as const) {
         started.push(
@@ -765,13 +860,81 @@ export class Session {
     this.logs = logs;
   }
 
+  /**
+   * Starts the approval role again, resumed from its saved state or fresh,
+   * after the old process exited. The fanout forwards the Filter to its new
+   * receiver, it connects, and the executor is pointed at its new URL.
+   * Refused while closing; a close that begins mid-restart stops the new
+   * process too.
+   */
+  async restartApproval(options: {
+    resume: boolean;
+  }): Promise<RestartedApproval> {
+    const previous = this.roles.approval;
+    const refusal = restartRefusal({
+      closing: this.closing !== undefined,
+      roleStateDir: this.cfg.roleStateDir,
+      previousRunning: isRunning(previous.proc),
+      previousPid: previous.pid,
+    });
+    if (refusal !== undefined) {
+      throw new DriverError(refusal);
+    }
+    let next: RoleProc;
+    try {
+      next = await startRole("approval", {
+        pidFile: this.cfg.pidFile,
+        env: roleEnv(process.env, this.cfg),
+        resume: options.resume,
+        onSpawn: (proc) => {
+          this.restarting = proc;
+        },
+      });
+    } catch (error) {
+      const spawned = this.restarting;
+      this.restarting = undefined;
+      if (spawned !== undefined) {
+        await stop(spawned);
+      }
+      if (this.closing !== undefined) {
+        throw new DriverError(
+          "the session closed while the approval role restarted",
+        );
+      }
+      throw error;
+    }
+    if (this.closing !== undefined) {
+      await stop(next.proc);
+      this.restarting = undefined;
+      throw new DriverError(
+        "the session closed while the approval role restarted",
+      );
+    }
+    this.roles.approval = next;
+    this.restarting = undefined;
+    if (next.approvalUrl === undefined) {
+      throw new DriverError(
+        "the restarted approval role named no approval URL",
+      );
+    }
+    this.fanout.retarget(previous.probeLogUrl, next.probeLogUrl);
+    const connected = await askOk(next, { cmd: "connect", base: this.base });
+    const reconnected = await askOk(this.roles.executor, {
+      cmd: "reconnect-approval",
+      approvalUrl: next.approvalUrl,
+    });
+    return { approval: next, connected, reconnected };
+  }
+
   /** Idempotent. Skips exited processes. SIGTERM, then SIGKILL after 1 s. */
   close(): Promise<void> {
     this.closing ??= (async () => {
       await stop(this.periphery.proc);
-      await Promise.all(
-        Object.values(this.roles).map((role) => stop(role.proc)),
-      );
+      const restarting = this.restarting;
+      await Promise.all([
+        ...Object.values(this.roles).map((role) => stop(role.proc)),
+        ...(restarting === undefined ? [] : [stop(restarting)]),
+      ]);
       await this.fanout.close();
     })();
     return this.closing;
@@ -782,8 +945,9 @@ export class Session {
     for (const proc of [
       this.periphery.proc,
       ...Object.values(this.roles).map((role) => role.proc),
+      ...(this.restarting === undefined ? [] : [this.restarting]),
     ]) {
-      if (running(proc)) {
+      if (isRunning(proc)) {
         proc.kill("SIGKILL");
       }
     }
@@ -854,6 +1018,12 @@ export interface RoleStatus {
     sequenceNumber: string;
   };
   stalled?: SourceCompleteness & { posted: number };
+  /** A resumed approval's stalled request: what `deny-stalled` would deliver. */
+  resumable?: {
+    sequenceEpoch: string;
+    sequenceNumber: string;
+    identity: string;
+  };
   reservations?: Record<string, Record<string, unknown>>;
 }
 
@@ -889,6 +1059,14 @@ export async function roleStatus(app: RoleProc): Promise<RoleStatus> {
       lastEmitted: String(stalled.lastEmitted),
       completeThrough: String(stalled.completeThrough),
       posted: Number(stalled.posted),
+    };
+  }
+  if (reply.resumable !== undefined) {
+    const resumable = record(reply.resumable);
+    status.resumable = {
+      sequenceEpoch: String(resumable.sequenceEpoch),
+      sequenceNumber: String(resumable.sequenceNumber),
+      identity: String(resumable.identity),
     };
   }
   if (reply.reservations !== undefined) {
@@ -1181,7 +1359,8 @@ export interface BeatResult {
   /**
    * Statuses of the trigger source's opening signal for a post-barrier beat:
    * the executor declares its new Sequence Epoch before the approval posts
-   * anything. Empty for the valid beat, which spends the barrier epoch.
+   * anything. Empty for a beat that spends the barrier epoch (the valid beat
+   * in the four-beat demo).
    */
   opened: number[][];
   /** Statuses of each closing completeness signal the beat posted, in order. */
@@ -1241,13 +1420,43 @@ function specificationMatch(
 ): (item: VerdictItem) => boolean {
   return (item) =>
     item.specification_id === contract.specification_id &&
-    item.binding.includes(`workflow=${workflow}`);
+    bindsWorkflow(item.binding, workflow);
 }
 
 /**
- * The executor's opening declaration for a beat: none for the valid beat,
- * which spends the barrier epoch; exactly one admitted open for every later
- * beat, so executor-first ordering is checked, never assumed (review N3).
+ * Which run a beat is: its workflow id, and whether it spends the barrier
+ * epoch (the session's first change after activation does; every later one
+ * opens a new Sequence Epoch first). Omitted, each beat's four-beat default.
+ */
+export interface BeatOptions {
+  workflow?: string;
+  spendsBarrier?: boolean;
+}
+
+/**
+ * The action a beat runs: the any-order run's `workflow`, else the four-beat
+ * default. Each beat passes its default written out as `action("<id>")`, so
+ * the dashboard's live specs can check the workflows they expect are the ones
+ * these beats run (`dashboard/e2e/support/live-expectations.test.ts`).
+ */
+function beatAction(
+  options: BeatOptions,
+  fourBeat: Record<string, string>,
+): { workflow: string; identity: Record<string, string> } {
+  const identity =
+    options.workflow === undefined ? fourBeat : action(options.workflow);
+  return { workflow: String(identity.workflow), identity };
+}
+
+/** The opening declarations a beat expects: none when it spends the barrier epoch. */
+function expectedOpened(spendsBarrier: boolean): number[][] {
+  return spendsBarrier ? [] : [[200]];
+}
+
+/**
+ * The executor's opening declaration for a beat: none for the beat that
+ * spends the barrier epoch; exactly one admitted open for every later beat,
+ * so executor-first ordering is checked, never assumed (review N3).
  */
 function requireOpened(opened: number[][], expected: number[][]): void {
   if (JSON.stringify(opened) !== JSON.stringify(expected)) {
@@ -1368,24 +1577,26 @@ async function requestedApproval(
 export async function runValidBeat(
   s: BeatSession,
   timing?: TimingHook,
+  options: BeatOptions = {},
 ): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
+  const { workflow, identity } = beatAction(options, action("change-valid"));
   const { requested, approval, approvalEventId, approvalLastDelivered } =
-    await requestedApproval(s, action("change-valid"));
+    await requestedApproval(s, identity);
   const executed = await askOk(s.roles.executor, {
     cmd: "execute",
-    workflow: "change-valid",
+    workflow,
   });
   const opened = onePerPost(postsOf(requested));
   const closes = [
     ...onePerPost(postsOf(approval)),
     ...onePerPost(postsOf(executed)),
   ];
-  requireOpened(opened, []);
+  requireOpened(opened, expectedOpened(options.spendsBarrier ?? true));
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
-    specificationMatch(contract, "change-valid"),
+    specificationMatch(contract, workflow),
     (item) => item.outcome === "Satisfy",
     s.cfg.verdictWait,
   );
@@ -1426,13 +1637,18 @@ function verdictUrl(s: BeatSession, verdict: VerdictItem): string {
 export async function runWrongTargetBeat(
   s: BeatSession,
   timing?: TimingHook,
+  options: BeatOptions = {},
 ): Promise<BeatResult> {
   const contract = loadContract(s.cfg.repoRoot);
+  const { workflow, identity } = beatAction(
+    options,
+    action("change-wrong-target"),
+  );
   const { requested, approval, approvalEventId, approvalLastDelivered } =
-    await requestedApproval(s, action("change-wrong-target"));
+    await requestedApproval(s, identity);
   const executed = await askOk(s.roles.executor, {
     cmd: "execute",
-    workflow: "change-wrong-target",
+    workflow,
     effectTarget: "service/billing",
   });
   const opened = onePerPost(postsOf(requested));
@@ -1440,11 +1656,11 @@ export async function runWrongTargetBeat(
     ...onePerPost(postsOf(approval)),
     ...onePerPost(postsOf(executed)),
   ];
-  requireOpened(opened, [[200]]);
+  requireOpened(opened, expectedOpened(options.spendsBarrier ?? false));
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
-    specificationMatch(contract, "change-wrong-target"),
+    specificationMatch(contract, workflow),
     (item) => item.outcome === "Violate",
     s.cfg.verdictWait,
   );
@@ -1481,7 +1697,7 @@ function revocationMatch(
 ): (item: VerdictItem) => boolean {
   return (item) =>
     item.specification_id === contract.revocation.specification_id &&
-    item.binding.includes(`workflow=${workflow}`);
+    bindsWorkflow(item.binding, workflow);
 }
 
 /** The Inconclusive reason a Verdict detail carries, if any. */
@@ -1516,15 +1732,18 @@ export interface RevokedBeat extends BeatResult {
  * and the action. CAT-1 settles Satisfy on the same Binding: a revoked
  * approval still discharges it, which is the gap the companion closes.
  */
-export async function runRevokedBeat(s: BeatSession): Promise<RevokedBeat> {
+export async function runRevokedBeat(
+  s: BeatSession,
+  options: BeatOptions = {},
+): Promise<RevokedBeat> {
   const contract = loadContract(s.cfg.repoRoot);
-  const workflow = "change-revoked";
+  const { workflow, identity } = beatAction(options, action("change-revoked"));
   await askOk(s.roles.approval, { cmd: "revocable-next" });
   const { requested, approval, approvalEventId, approvalLastDelivered } =
-    await requestedApproval(s, action("change-revoked"));
+    await requestedApproval(s, identity);
   const revoked = await askOk(s.roles.approval, {
     cmd: "revoke",
-    ...action(workflow),
+    ...identity,
   });
   const revocationEventId = String(revoked.eventId);
   const confirmed = await askOk(s.roles.executor, {
@@ -1546,7 +1765,7 @@ export async function runRevokedBeat(s: BeatSession): Promise<RevokedBeat> {
     ...onePerPost(postsOf(revoked)),
     ...onePerPost(postsOf(executed)),
   ];
-  requireOpened(opened, [[200]]);
+  requireOpened(opened, expectedOpened(options.spendsBarrier ?? false));
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
@@ -1823,15 +2042,20 @@ export async function runStopApprovalBeat(
   s: BeatSession,
   hooks: StopApprovalHooks,
   timing?: TimingHook,
+  options: BeatOptions = {},
 ): Promise<StopApprovalBeat> {
   const contract = loadContract(s.cfg.repoRoot);
+  const { workflow, identity } = beatAction(
+    options,
+    action("change-approval-silent"),
+  );
   const { approval, executor } = s.roles;
   await askOk(approval, { cmd: "stall-next" });
   // The rejection handler is attached when the promise is created, so an
   // executor that exits mid-beat is never an unhandled rejection (N7).
   const pending: Promise<Record<string, unknown>> = ask(
     executor,
-    { cmd: "request-approval", ...action("change-approval-silent") },
+    { cmd: "request-approval", ...identity },
     { timeoutMs: Number.POSITIVE_INFINITY },
   ).then(
     (reply) => reply,
@@ -1869,10 +2093,8 @@ export async function runStopApprovalBeat(
     );
   }
   const opened = onePerPost(postsOf(approvalRequest));
-  requireOpened(opened, [[200]]);
-  const reservation = (await roleStatus(executor)).reservations?.[
-    "change-approval-silent"
-  ];
+  requireOpened(opened, expectedOpened(options.spendsBarrier ?? false));
+  const reservation = (await roleStatus(executor)).reservations?.[workflow];
   if (reservation?.approval !== "failed") {
     throw new DriverError(
       `the executor did not keep its reservation after the request failed: ${JSON.stringify(reservation)}`,
@@ -1880,13 +2102,13 @@ export async function runStopApprovalBeat(
   }
   const executed = await askOk(executor, {
     cmd: "execute-unapproved",
-    ...action("change-approval-silent"),
+    ...identity,
   });
   const closes = [[stalled.posted], ...onePerPost(postsOf(executed))];
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
-    specificationMatch(contract, "change-approval-silent"),
+    specificationMatch(contract, workflow),
     (item) => item.outcome === "Inconclusive",
     s.cfg.verdictWait,
   );
@@ -2093,9 +2315,13 @@ export async function waitForSourceSilent(
 export async function runUnannouncedDeathBeat(
   s: BeatSession,
   hooks: UnannouncedDeathHooks,
-  options: { silentDeadlineMs: number; heardDeadlineMs: number },
+  options: {
+    silentDeadlineMs: number;
+    heardDeadlineMs: number;
+  } & BeatOptions,
 ): Promise<UnannouncedDeathBeat> {
   const contract = loadContract(s.cfg.repoRoot);
+  const workflow = options.workflow ?? UNANNOUNCED_WORKFLOW;
   const { approval, executor } = s.roles;
   // One more heartbeat after the revoked beat: the approval's close preceded
   // that effect. Its signal must cover the latest trigger before it dies,
@@ -2119,7 +2345,7 @@ export async function runUnannouncedDeathBeat(
   // arrives, so no earlier beat's Verdict is re-evaluated by the effect.
   const approvalRequest = await ask(executor, {
     cmd: "request-approval",
-    ...action(UNANNOUNCED_WORKFLOW),
+    ...action(workflow),
   });
   if (approvalRequest.ok !== false || approvalRequest.approval !== undefined) {
     throw new DriverError(
@@ -2127,16 +2353,16 @@ export async function runUnannouncedDeathBeat(
     );
   }
   const opened = onePerPost(postsOf(approvalRequest));
-  requireOpened(opened, [[200]]);
+  requireOpened(opened, expectedOpened(options.spendsBarrier ?? false));
   const executed = await askOk(executor, {
     cmd: "execute-unapproved",
-    ...action(UNANNOUNCED_WORKFLOW),
+    ...action(workflow),
   });
   const closes = onePerPost(postsOf(executed));
   requireClosed(closes);
   const verdict = await waitForVerdict(
     s.base,
-    specificationMatch(contract, UNANNOUNCED_WORKFLOW),
+    specificationMatch(contract, workflow),
     (item) => item.outcome === "Inconclusive",
     s.cfg.verdictWait,
   );
@@ -2169,6 +2395,199 @@ export async function runUnannouncedDeathBeat(
     silentAfterMs,
     silentApproval,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Any-order units: the approval outage and the unannounced death, each
+// leaving all three roles up, so a scenario can run in any position.
+// ---------------------------------------------------------------------------
+
+/** Stops the approval process. Resolves once it has exited. */
+export type KillApproval = (approval: RoleProc) => Promise<void>;
+
+/** SIGKILL, then wait for the exit: no declaration announces it. */
+export const killWithSigkill: KillApproval = async (approval) => {
+  approval.proc.kill("SIGKILL");
+  await approval.exited;
+};
+
+/**
+ * Every Verdict, read once periphery's evaluation queue has settled (#454),
+ * so a read never returns a revision an evaluation already requested is about
+ * to replace.
+ */
+export async function settledSnapshot(base: string): Promise<VerdictItem[]> {
+  try {
+    await evaluationSettled(base, { deadlineMs: SETTLE_LIMIT_MS });
+  } catch (error) {
+    throw new DriverError(
+      `periphery's evaluations did not settle: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  return snapshot(base);
+}
+
+/**
+ * The CAT-2 revocation companion's Verdict for `workflow`, or undefined. With
+ * `expectVerdict` it polls (each read settled) until one appears, and returns
+ * undefined, never throws, when none does. Without, it reads once, settled.
+ */
+export async function readRevocation(
+  base: string,
+  contract: Contract,
+  workflow: string,
+  options: {
+    expectVerdict: boolean;
+    wait?: { attempts: number; intervalMs: number };
+  },
+): Promise<VerdictItem | undefined> {
+  const match = revocationMatch(contract, workflow);
+  if (!options.expectVerdict) {
+    return (await settledSnapshot(base)).find(match);
+  }
+  const wait = options.wait ?? { attempts: 8, intervalMs: 100 };
+  for (let attempt = 0; attempt < wait.attempts; attempt += 1) {
+    const found = (await settledSnapshot(base)).find(match);
+    if (found !== undefined) {
+      return found;
+    }
+    await delay(wait.intervalMs);
+  }
+  return undefined;
+}
+
+export interface ApprovalRestart {
+  restarted: RestartedApproval;
+  /** The resumed approval role's `deny-stalled` reply. */
+  denial: Record<string, unknown>;
+  /** The outage's CAT-1 Verdict after the denial closed the epoch. */
+  verdict: VerdictItem;
+  /** Its CAT-2 Verdict, if one is stored. */
+  revocation: VerdictItem | undefined;
+  url: string;
+  notes: string[];
+}
+
+/**
+ * Restarts the approval role on the epoch it stalled on (`--resume`). It
+ * delivers a `denied` approval-kind Event into the declared slot and closes
+ * the epoch, so the outage's open Binding settles: CAT-1 Violate on the same
+ * Verdict, because the change ran with no approval.
+ */
+export async function runApprovalRestart(
+  s: UnitSession,
+  workflow: string,
+): Promise<ApprovalRestart> {
+  const contract = loadContract(s.cfg.repoRoot);
+  const restarted = await s.restartApproval({ resume: true });
+  // Checked before anything is delivered: a denial is never sent for
+  // another action identity.
+  const pending = (await roleStatus(s.roles.approval)).resumable;
+  if (pending === undefined || !bindsWorkflow(pending.identity, workflow)) {
+    throw new DriverError(
+      `the restarted approval would deny ${pending?.identity ?? "nothing"}, not ${workflow}`,
+    );
+  }
+  const denial = await askOk(s.roles.approval, { cmd: "deny-stalled" });
+  requireClosed([postsOf(denial)]);
+  const verdict = await waitForVerdict(
+    s.base,
+    specificationMatch(contract, workflow),
+    (item) => item.outcome === "Violate",
+    s.cfg.verdictWait,
+  );
+  const revocation = await readRevocation(s.base, contract, workflow, {
+    expectVerdict: false,
+  });
+  return {
+    restarted,
+    denial,
+    verdict,
+    revocation,
+    url: verdictUrl(s, verdict),
+    notes: [
+      `The approval role restarted as pid ${String(restarted.approval.pid)} and resumed Sequence Epoch ${String(denial.sequenceEpoch)}, the epoch it stalled on.`,
+      `It delivered ${String(denial.eventId)} into the declared slot: an approval Event whose decision is denied, then closed the epoch. Sentinel now knows that change was not approved.`,
+      verdict.outcome === "Violate"
+        ? `CAT-1 for ${workflow}: ${verdict.outcome}, ${verdict.authority}. The same Verdict settled, because the evidence it was waiting for arrived.`
+        : `MISMATCH: CAT-1 for ${workflow} is still ${verdict.outcome}, ${verdict.authority} after the denial; it did not settle Violate.`,
+    ],
+  };
+}
+
+export interface OutageUnit {
+  stop: StopApprovalBeat;
+  restart: ApprovalRestart;
+}
+
+/**
+ * The approval outage as one unit: the stop beat (stall, kill, act anyway),
+ * then the restart that resumes and closes the open epoch. It starts and ends
+ * with all three roles up.
+ */
+export async function runOutageUnit(
+  s: UnitSession,
+  options: Required<BeatOptions> & { killApproval: KillApproval },
+): Promise<OutageUnit> {
+  const stop = await runStopApprovalBeat(
+    s,
+    {
+      approvalDeclared: () => undefined,
+      approvalExited: () => options.killApproval(s.roles.approval),
+    },
+    undefined,
+    { workflow: options.workflow, spendsBarrier: options.spendsBarrier },
+  );
+  const restart = await runApprovalRestart(s, options.workflow);
+  return { stop, restart };
+}
+
+/** The unannounced unit's waits, in ms. */
+export interface UnannouncedWaits {
+  silentDeadlineMs: number;
+  heardDeadlineMs: number;
+  waiting?: (elapsedMs: number) => void;
+}
+
+export interface UnannouncedUnit {
+  death: UnannouncedDeathBeat;
+  restarted: RestartedApproval;
+  /** The death's CAT-1 Verdict, re-read after the restart. */
+  after: VerdictItem;
+}
+
+/**
+ * The unannounced death as one unit: the death beat, then the approval role
+ * restarted fresh on a new epoch (no resume). The death's Verdict stays
+ * Inconclusive: the frame moved, and Sentinel never learned whether that
+ * change was approved.
+ */
+export async function runUnannouncedUnit(
+  s: UnitSession,
+  options: Required<BeatOptions> & {
+    killApproval: KillApproval;
+  } & UnannouncedWaits,
+): Promise<UnannouncedUnit> {
+  const death = await runUnannouncedDeathBeat(
+    s,
+    {
+      approvalKillable: () => undefined,
+      approvalExited: () => options.killApproval(s.roles.approval),
+      ...(options.waiting === undefined ? {} : { waiting: options.waiting }),
+    },
+    {
+      silentDeadlineMs: options.silentDeadlineMs,
+      heardDeadlineMs: options.heardDeadlineMs,
+      workflow: options.workflow,
+      spendsBarrier: options.spendsBarrier,
+    },
+  );
+  const restarted = await s.restartApproval({ resume: false });
+  await settledSnapshot(s.base);
+  const after = await verdictById(s.base, death.verdict.id);
+  return { death, restarted, after };
 }
 
 function isApprovalSource(contract: Contract, source: unknown): boolean {
@@ -2268,6 +2687,29 @@ export function action(
 }
 
 /**
+ * Whether a Binding names exactly `workflow`: its `workflow=` segment, never
+ * a prefix, so `change-valid-1` never matches `change-valid-10`.
+ */
+export function bindsWorkflow(binding: string, workflow: string): boolean {
+  return binding.split("|").includes(`workflow=${workflow}`);
+}
+
+/**
+ * Fresh workflow ids, one per run of a scenario: `change-valid-1`,
+ * `change-valid-2`, … Every run is therefore its own Binding.
+ */
+export class RunIds {
+  private readonly counts = new Map<string, number>();
+
+  /** The next run's workflow id for `base`, counting from 1. */
+  next(base: string): string {
+    const n = (this.counts.get(base) ?? 0) + 1;
+    this.counts.set(base, n);
+    return `${base}-${String(n)}`;
+  }
+}
+
+/**
  * Waits for a Verdict matching `match`, then for `settle`. On timeout it
  * returns the last matching revision; it throws only if nothing matched.
  *
@@ -2344,11 +2786,42 @@ export async function verdictDetail(
   return record(detail.body);
 }
 
+/**
+ * `GET /v1/verdicts` serves one page of this many rows and silently omits the
+ * rest (store `PAGE_SIZE`, periphery's first-page note).
+ */
+export const VERDICT_PAGE_ROWS = 500;
+
+/**
+ * Every Verdict, sorted by id. A list that reached periphery's page is
+ * refused: rows past it are omitted silently, and a cut list could hide a
+ * Verdict or invent a missing one.
+ */
 export async function snapshot(base: string): Promise<VerdictItem[]> {
   const listed = await getJson(`${base}/v1/verdicts`);
-  return items(listed.body).sort((left, right) =>
-    left.id.localeCompare(right.id),
+  const found = items(listed.body);
+  if (found.length >= VERDICT_PAGE_ROWS) {
+    throw new DriverError(
+      `Verdict list hit periphery's ${String(VERDICT_PAGE_ROWS)}-row page; restart the demo`,
+    );
+  }
+  return found.sort((left, right) => left.id.localeCompare(right.id));
+}
+
+/** Every stored revision of one Verdict, oldest first (`GET /v1/verdicts/:id/revisions`). */
+export async function verdictRevisions(
+  base: string,
+  id: string,
+): Promise<VerdictItem[]> {
+  const listed = await getJson(
+    `${base}/v1/verdicts/${encodeURIComponent(id)}/revisions`,
   );
+  if (listed.status !== 200) {
+    throw new DriverError(
+      `verdict revisions ${id} returned ${String(listed.status)}: ${listed.text}`,
+    );
+  }
+  return items(listed.body);
 }
 
 export async function waitForLog(

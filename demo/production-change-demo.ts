@@ -30,6 +30,13 @@
  * only that path: no figure is ever printed here. A discarded run is never
  * a mismatch. The method is `docs/demo/verdict-latency.md`.
  *
+ * `--shuffle [N] [--seed S]` (any-order demo) plays the scenarios in N
+ * seeded random orders in one session (`any-order.ts`), re-reads every
+ * Verdict after each unit, prints a per-scenario table and the seed, and
+ * exits 1 on any order dependence. `--free` is a menu a judge presses in any
+ * order, repeats included. `--with-unannounced` adds the unannounced source
+ * death to either, with the demo floors. Both honour `SENTINEL_DEMO_LISTEN`.
+ *
  * The browser specs' opt-in hooks (#491), all off by default and refused
  * with exit 2 before anything starts: `SENTINEL_DEMO_CLOCK=pinned` and
  * `SENTINEL_DEMO_EVENTS_OUT` (`demo-hooks.ts`, `demo-events.ts`). Unset,
@@ -39,17 +46,58 @@
  * entry point.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { cpus, platform, release, totalmem } from "node:os";
-import { resolve as resolvePath } from "node:path";
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { cpus, platform, release, tmpdir, totalmem } from "node:os";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
+  AUTHORITY_NOTE,
+  DEFAULT_SHUFFLE_ORDERS,
+  DRIVER_RUNNERS,
+  DRIVER_SHUFFLE_DEPS,
+  MAX_SEED,
+  MAX_SHUFFLE_ORDERS,
+  demoFloorsLine,
+  freeExitCode,
+  freeMenu,
+  movedVerdicts,
+  observeApproval,
+  randomSeed,
+  readPress,
+  renderMenu,
+  renderShuffleTable,
+  renderUnitLine,
+  runShuffle,
+  runUnit,
+  satisfyFindings,
+  scenario,
+  scoreboard,
+  seededOrders,
+  shuffleExitCode,
+  shuffleUnits,
+  unitFindings,
+  type FreeState,
+  type ScenarioKind,
+} from "./any-order";
+import {
   DriverError,
   REPO_ROOT,
   Session,
+  bindsWorkflow,
   delay,
+  isRunning,
+  killWithSigkill,
+  RunIds,
+  runApprovalRestart,
+  settledSnapshot,
   assertPortFree,
   barrierReason,
   bootstrap,
@@ -83,7 +131,9 @@ import {
   type SourceCompleteness,
   type SourceLiveness,
   type TimingHook,
+  type StopApprovalHooks,
   type UnannouncedDeathBeat,
+  type UnannouncedWaits,
   type VerdictItem,
 } from "./production-change-driver";
 import { evaluationSettled } from "./evaluation-queue";
@@ -157,6 +207,53 @@ export function createEnterGate(input: Readable): EnterGate {
     cancel: () => {
       waiter = undefined;
     },
+    close: () => lines.close(),
+  };
+}
+
+/** The `--free` menu's input: one choice at a time. */
+export interface MenuInput {
+  /**
+   * Resolves on the next line typed after this call (a later call replaces
+   * an earlier pending one); rejects if input closes first.
+   */
+  next(): Promise<string>;
+  close(): void;
+}
+
+/**
+ * Menu input for `--free`. Lines arriving with no pending {@link MenuInput.next}
+ * (typed while a unit runs) are dropped, so a judge mashing keys never queues
+ * a press. Cooked mode keeps Ctrl-C a SIGINT.
+ */
+export function createMenuInput(input: Readable): MenuInput {
+  const lines = createInterface({ input, terminal: false });
+  let waiter:
+    | { resolve: (line: string) => void; reject: (error: Error) => void }
+    | undefined;
+  let closed = false;
+  const closedError = () =>
+    new DriverError("input closed; press q or Ctrl-C to stop");
+  lines.on("line", (line) => {
+    const current = waiter;
+    waiter = undefined;
+    current?.resolve(line);
+  });
+  lines.on("close", () => {
+    closed = true;
+    const current = waiter;
+    waiter = undefined;
+    current?.reject(closedError());
+  });
+  return {
+    next: () =>
+      new Promise<string>((resolve, reject) => {
+        if (closed) {
+          reject(closedError());
+          return;
+        }
+        waiter = { resolve, reject };
+      }),
     close: () => lines.close(),
   };
 }
@@ -499,25 +596,63 @@ export function createShutdown(
   };
 }
 
-interface Options {
+/** Which demo runs: the four beats, the `--free` menu, or a `--shuffle` proof run. */
+export type DemoMode =
+  | { kind: "beats" }
+  | { kind: "free"; withUnannounced: boolean }
+  | {
+      kind: "shuffle";
+      orders: number;
+      seed: number | undefined;
+      withUnannounced: boolean;
+    };
+
+export interface Options {
   store: "postgres" | "memory";
   unattended: boolean;
   /** Beat 4 is an unannounced source death (#455). */
   unannounced: boolean;
+  mode: DemoMode;
 }
 
-function parseOptions(argv: string[]): Options | "help" {
+const EXCLUSIVE = "--free, --shuffle and --unattended are mutually exclusive";
+
+export function parseOptions(argv: string[]): Options | "help" {
   const options: Options = {
     store: "postgres",
     unattended: false,
     unannounced: false,
+    mode: { kind: "beats" },
   };
+  let free = false;
+  let shuffle = false;
+  let ordersText: string | undefined;
+  let seedGiven = false;
+  let seedText: string | undefined;
+  let withUnannounced = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--unattended") {
       options.unattended = true;
     } else if (arg === "--unannounced") {
       options.unannounced = true;
+    } else if (arg === "--free") {
+      free = true;
+    } else if (arg === "--shuffle") {
+      shuffle = true;
+      const next = argv[index + 1];
+      if (next !== undefined && /^[0-9]+$/.test(next)) {
+        ordersText = next;
+        index += 1;
+      }
+    } else if (arg === "--seed") {
+      seedGiven = true;
+      seedText = argv[index + 1];
+      if (seedText !== undefined) {
+        index += 1;
+      }
+    } else if (arg === "--with-unannounced") {
+      withUnannounced = true;
     } else if (arg === "--store") {
       const value = argv[index + 1];
       if (value !== "postgres" && value !== "memory") {
@@ -531,7 +666,89 @@ function parseOptions(argv: string[]): Options | "help" {
       throw new DriverError(`unknown argument ${String(arg)}`);
     }
   }
+  if ([free, shuffle, options.unattended].filter(Boolean).length > 1) {
+    throw new DriverError(EXCLUSIVE);
+  }
+  if (options.unannounced && (free || shuffle)) {
+    throw new DriverError(
+      "--unannounced is the four-beat demo's beat 4; use --with-unannounced with --free or --shuffle",
+    );
+  }
+  if (withUnannounced && !free && !shuffle) {
+    throw new DriverError("--with-unannounced needs --free or --shuffle");
+  }
+  if (seedGiven && !shuffle) {
+    throw new DriverError("--seed needs --shuffle");
+  }
+  if (free) {
+    options.mode = { kind: "free", withUnannounced };
+  } else if (shuffle) {
+    const orders =
+      ordersText === undefined ? DEFAULT_SHUFFLE_ORDERS : Number(ordersText);
+    if (orders < 1 || orders > MAX_SHUFFLE_ORDERS) {
+      throw new DriverError(
+        `--shuffle takes 1 to ${String(MAX_SHUFFLE_ORDERS)} orders, got ${String(ordersText)}`,
+      );
+    }
+    let seed: number | undefined;
+    if (seedGiven) {
+      seed =
+        seedText !== undefined && /^[0-9]+$/.test(seedText)
+          ? Number(seedText)
+          : undefined;
+      if (seed === undefined || seed > MAX_SEED) {
+        throw new DriverError(
+          `--seed takes a whole number from 0 to ${String(MAX_SEED)}, got ${seedText ?? "(nothing)"}`,
+        );
+      }
+    }
+    options.mode = { kind: "shuffle", orders, seed, withUnannounced };
+  }
   return options;
+}
+
+/** A shuffle, like `--unattended`, did not check everything if a signal cut it short. */
+export function signalsUnattended(options: Options): boolean {
+  return options.unattended || options.mode.kind === "shuffle";
+}
+
+/** Why the browser-spec hooks cannot serve this mode, or undefined. */
+export function modeRefusal(
+  options: Options,
+  hooks: Pick<DemoHooks, "clock" | "events">,
+): string | undefined {
+  const mode = options.mode;
+  if (mode.kind === "beats") {
+    return undefined;
+  }
+  if (hooks.clock.kind === "pinned") {
+    if (mode.kind === "free") {
+      return "--free needs periphery's own clock; unset SENTINEL_DEMO_CLOCK";
+    }
+    if (mode.withUnannounced) {
+      return "--with-unannounced needs periphery's own clock; unset SENTINEL_DEMO_CLOCK";
+    }
+  }
+  if (hooks.events !== null) {
+    return "SENTINEL_DEMO_EVENTS_OUT is for the four-beat demo's browser specs; unset it for --free and --shuffle";
+  }
+  return undefined;
+}
+
+/**
+ * Where the roles save their state: beside the launcher's pid file (its
+ * per-run directory, which it removes), else a temp dir this CLI owns and
+ * removes on shutdown.
+ */
+export function roleStateDirFor(
+  env: NodeJS.ProcessEnv,
+  makeTemp: () => string = () => mkdtempSync(join(tmpdir(), "sntl-roles-")),
+): { dir: string; owned: boolean } {
+  const pidFile = env.SENTINEL_DEMO_PID_FILE;
+  if (pidFile !== undefined && pidFile !== "") {
+    return { dir: join(dirname(pidFile), "roles"), owned: false };
+  }
+  return { dir: makeTemp(), owned: true };
 }
 
 function say(line = ""): void {
@@ -581,6 +798,8 @@ function runMetadata(store: string, heartbeatMs: number): RunMetadata {
 }
 
 let session: Session | undefined;
+/** A role state dir this CLI created; removed on shutdown. */
+let ownedRoleStateDir: string | undefined;
 
 /** Timing mode's run state; its lines are written from `main`'s `finally`. */
 let timingRun:
@@ -616,7 +835,13 @@ function finishTiming(checksPassed: boolean): void {
 
 const shutdown = createShutdown(
   async () => {
-    await session?.close();
+    try {
+      await session?.close();
+    } finally {
+      if (ownedRoleStateDir !== undefined) {
+        rmSync(ownedRoleStateDir, { recursive: true, force: true });
+      }
+    }
   },
   (code) => process.exit(code),
   say,
@@ -1179,6 +1404,368 @@ async function run(
  * approval Event the beat is about. Written after the beat's own checks, so a
  * MISMATCH line for the beat is already on stdout when a spec reads it.
  */
+/**
+ * The any-order modes (`--free`, `--shuffle`): the same preflight as the
+ * four-beat demo, a session whose roles save their state (so the approval can
+ * be restarted), bootstrap, then the menu or the proof run. Returns the exit
+ * code.
+ */
+async function runAnyOrder(
+  options: Options,
+  hooks: DemoHooks,
+): Promise<number> {
+  const mode = options.mode;
+  if (mode.kind === "beats") {
+    throw new DriverError("runAnyOrder needs --free or --shuffle");
+  }
+  say(ADR_0019_DISCLAIMER);
+  say();
+  const listen = process.env.SENTINEL_DEMO_LISTEN ?? "127.0.0.1:8080";
+  const { host, port } = splitListen(listen);
+  const floorMs =
+    mode.kind === "free" || mode.withUnannounced
+      ? applyUnannouncedDefaults(process.env)
+      : undefined;
+  await assertPortFree(host, port);
+  const peripheryBin = resolvePeripheryBin(process.env, REPO_ROOT);
+  if (!existsSync(peripheryBin)) {
+    throw new DriverError(
+      `${peripheryBin} is missing; \`just demo\` builds it`,
+    );
+  }
+  const dashboardDir =
+    process.env.SENTINEL_DASHBOARD_DIR ??
+    resolvePath(REPO_ROOT, ".generated/demo/dashboard-dist");
+  if (!bundleContains(dashboardDir, "Live Verdict control plane")) {
+    throw new DriverError(
+      `${dashboardDir} has no Verdict surface build; \`just demo\` builds it`,
+    );
+  }
+  const contract = loadContract(REPO_ROOT);
+  const contractText = readFileSync(
+    resolvePath(REPO_ROOT, "docs/demo/production-change.md"),
+    "utf8",
+  );
+  const heartbeatMs = resolveHeartbeatMs({ clock: hooks.clock });
+  const tickMs = Number(process.env.SENTINEL_LIVENESS_TICK_MS ?? "5000");
+  if (floorMs !== undefined) {
+    if (heartbeatMs === 0) {
+      throw new DriverError(
+        "--free and --with-unannounced need heartbeats on: with SENTINEL_DEMO_HEARTBEAT_MS=0 a live role would read silent too",
+      );
+    }
+    say(demoFloorsLine(floorMs, tickMs, heartbeatMs));
+  }
+  const roleState = roleStateDirFor(process.env);
+  if (roleState.owned) {
+    ownedRoleStateDir = roleState.dir;
+  }
+  const s = await Session.start({
+    repoRoot: REPO_ROOT,
+    peripheryBin,
+    dashboardDir,
+    store: options.store,
+    listen,
+    clock: hooks.clock,
+    verdictWait: { attempts: 150, intervalMs: 200 },
+    pidFile: process.env.SENTINEL_DEMO_PID_FILE,
+    heartbeatMs,
+    roleStateDir: roleState.dir,
+  });
+  session = s;
+  say("Processes (each a real OS process):");
+  for (const { name, pid } of s.pids()) {
+    say(`  ${name.padEnd(18)} pid ${String(pid)}`);
+  }
+  say(`  ${"driver".padEnd(18)} pid ${String(process.pid)}`);
+  say(clockBanner(hooks, options.store));
+  const report = await bootstrap(s, contractText);
+  requireBootstrap(report, contract);
+  say(
+    `Specification ${contract.specification_id} and its revocation companion ${contract.revocation.specification_id} are Promoted, Active, and in Shadow (Filter epoch ${report.epoch}).`,
+  );
+  say(AUTHORITY_NOTE);
+  say(`Open ${s.base}/verdicts (Sources: ${s.base}/sources)`);
+  say();
+  let announced = 0;
+  const unannounced: UnannouncedWaits | undefined =
+    floorMs === undefined
+      ? undefined
+      : {
+          silentDeadlineMs: floorMs + heartbeatMs + 3 * tickMs + 15_000,
+          heardDeadlineMs: 2 * heartbeatMs + 2_000,
+          waiting: (elapsedMs: number) => {
+            if (elapsedMs - announced >= 5_000) {
+              announced = elapsedMs;
+              say(
+                `  waiting for the approval source to read silent (${String(Math.round(elapsedMs / 1_000))} s)...`,
+              );
+            }
+          },
+        };
+  if (mode.kind === "free") {
+    return runFree(s, contract, mode.withUnannounced, unannounced);
+  }
+  const seed = mode.seed ?? randomSeed();
+  const orders = seededOrders(
+    shuffleUnits(mode.withUnannounced),
+    mode.orders,
+    seed,
+  );
+  say(
+    `Seed ${String(seed)}${mode.seed === undefined ? " (drawn for this run)" : ""}; repeat this run with --shuffle ${String(mode.orders)} --seed ${String(seed)}${mode.withUnannounced ? " --with-unannounced" : ""}.`,
+  );
+  orders.forEach((order, index) => {
+    say(
+      `  order ${String(index + 1)}: ${order.map((kind) => scenario(kind).label).join(", ")}`,
+    );
+  });
+  say();
+  const shuffled = await runShuffle(
+    DRIVER_SHUFFLE_DEPS,
+    s,
+    contract,
+    { seed, orders },
+    {
+      killApproval: killWithSigkill,
+      ...(unannounced === undefined ? {} : { unannounced }),
+      unitDone: (run) => {
+        announced = 0;
+        say(renderUnitLine(run, contract));
+      },
+    },
+  );
+  say();
+  for (const line of renderShuffleTable(shuffled, contract)) {
+    say(line);
+  }
+  return shuffleExitCode(shuffled);
+}
+
+/**
+ * `--free`: a menu a judge presses in any order, repeats included. Every run
+ * takes a fresh workflow; only the first change spends the barrier epoch.
+ * After each press every Verdict is re-read and any earlier one that changed
+ * is flagged. While the approval is down only restart (5) and q are offered.
+ * Each press is checked against its scenario's expected outcomes and
+ * invariant 3; a miss is shown as MISMATCH. Returns 1 at q once any MISMATCH
+ * or CHANGED earlier Verdict was shown, else 0; 1 when a step failed.
+ */
+async function runFree(
+  s: Session,
+  contract: Contract,
+  withUnannounced: boolean,
+  unannounced: UnannouncedWaits | undefined,
+): Promise<number> {
+  const menu = createMenuInput(process.stdin);
+  let state: FreeState = {
+    approvalDown: false,
+    downWorkflow: undefined,
+    withUnannounced,
+  };
+  const ids = new RunIds();
+  let spent = false;
+  const order: string[] = [];
+  /** Every MISMATCH shown, CHANGED earlier Verdicts included: q exits 1 on any. */
+  const failures: string[] = [];
+  /** Each workflow pressed, with its scenario, for invariant 3. */
+  const kinds = new Map<string, ScenarioKind>();
+  /** Each outage's CAT-1 while the approval was down, for its settled check. */
+  const whileDown = new Map<string, VerdictItem>();
+  let presses = 0;
+  let baseline = await settledSnapshot(s.base);
+  /** The four-beat wording: kill it from another terminal, or press Enter. */
+  const presenterKill: StopApprovalHooks = {
+    approvalDeclared: (pid, declared) => {
+      say(
+        `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
+      );
+      say(`  In a second terminal: kill -9 ${String(pid)}`);
+      say(
+        `  Waiting for pid ${String(pid)} to exit (Enter = the demo kills it)`,
+      );
+    },
+    approvalExited: async () => {
+      const approval = s.roles.approval;
+      await Promise.race([
+        approval.exited,
+        menu.next().then(async () => {
+          approval.proc.kill("SIGKILL");
+          await approval.exited;
+        }),
+      ]);
+      say(`  pid ${String(approval.pid)} has exited.`);
+    },
+  };
+  try {
+    for (;;) {
+      const observed = observeApproval(state, isRunning(s.roles.approval.proc));
+      state = observed.state;
+      if (observed.notice !== undefined) {
+        say(observed.notice);
+      }
+      for (const line of renderMenu(freeMenu(state))) {
+        say(line);
+      }
+      const pressed = await readPress(menu, state, () =>
+        isRunning(s.roles.approval.proc),
+      );
+      state = pressed.state;
+      if (pressed.notice !== undefined) {
+        say(pressed.notice);
+      }
+      const choice = pressed.choice;
+      if ("refused" in choice) {
+        say(choice.refused);
+        say();
+        continue;
+      }
+      if (choice.item === "quit") {
+        break;
+      }
+      let own: string | undefined;
+      /** The scenario this press checks, and at which stage. */
+      let check: { kind: ScenarioKind; stage: "settled" | "down" } | undefined;
+      const notes: string[] = [];
+      presses += 1;
+      try {
+        switch (choice.item) {
+          case "valid":
+          case "wrong-target":
+          case "revoked":
+          case "unannounced": {
+            const kind = choice.item;
+            own = ids.next(scenario(kind).workflowBase);
+            say(`${scenario(kind).label} (${own}):`);
+            const outcome = await runUnit(DRIVER_RUNNERS, s, kind, {
+              workflow: own,
+              spendsBarrier: !spent,
+              killApproval: killWithSigkill,
+              ...(unannounced === undefined ? {} : { unannounced }),
+            });
+            spent = true;
+            order.push(own);
+            kinds.set(own, kind);
+            check = { kind, stage: "settled" };
+            notes.push(...outcome.notes, `Open: ${outcome.url}`);
+            break;
+          }
+          case "stop": {
+            own = ids.next("change-approval-silent");
+            say(`Stop approval and act anyway (${own}):`);
+            const beat = await runStopApprovalBeat(
+              s,
+              presenterKill,
+              undefined,
+              { workflow: own, spendsBarrier: !spent },
+            );
+            spent = true;
+            order.push(own);
+            kinds.set(own, "outage");
+            check = { kind: "outage", stage: "down" };
+            state = { ...state, approvalDown: true, downWorkflow: own };
+            notes.push(
+              ...beat.notes,
+              `Open: ${beat.url}`,
+              "The approval service is down. Press 5 to restart it: it resumes the epoch it stalled on, records this request as denied, and this Verdict settles.",
+            );
+            break;
+          }
+          case "restart": {
+            if (state.downWorkflow !== undefined) {
+              own = state.downWorkflow;
+              say(`Restart approval (settles ${own}):`);
+              const restart = await runApprovalRestart(s, own);
+              check = { kind: "outage", stage: "settled" };
+              notes.push(...restart.notes, `Open: ${restart.url}`);
+            } else {
+              say("Restart approval (no outage to settle):");
+              const restarted = await s.restartApproval({ resume: false });
+              notes.push(
+                `The approval role restarted as pid ${String(restarted.approval.pid)} on a new Sequence Epoch: it had no stalled request to resume.`,
+              );
+            }
+            state = { ...state, approvalDown: false, downWorkflow: undefined };
+            break;
+          }
+        }
+      } catch (error) {
+        if (error instanceof DriverError) {
+          say(`demo: ${error.message}`);
+          return 1;
+        }
+        throw error;
+      }
+      const after = await settledSnapshot(s.base);
+      const moves = movedVerdicts(
+        baseline,
+        after,
+        new Set(own === undefined ? [] : [own]),
+      );
+      for (const note of notes) {
+        say(`  - ${note}`);
+      }
+      say();
+      for (const line of scoreboard(after, moves, contract, order)) {
+        say(line);
+      }
+      for (const move of moves) {
+        failures.push(
+          `${move.workflow} ${move.specification_id === contract.specification_id ? "CAT-1" : "CAT-2"} changed while running ${own ?? "a restart"}`,
+        );
+      }
+      const found: string[] = [];
+      if (own !== undefined && check !== undefined) {
+        const workflow = own;
+        const of = (specificationId: string) =>
+          after.find(
+            (item) =>
+              item.specification_id === specificationId &&
+              bindsWorkflow(item.binding, workflow),
+          );
+        const cat1 = of(contract.specification_id);
+        if (check.stage === "down" && cat1 !== undefined) {
+          whileDown.set(workflow, cat1);
+        }
+        const down = whileDown.get(workflow);
+        found.push(
+          ...unitFindings(
+            check.kind,
+            `${scenario(check.kind).label} (${workflow}, press ${String(presses)})`,
+            {
+              cat1,
+              cat2: of(contract.revocation.specification_id),
+              ...(down === undefined ? {} : { whileDown: down }),
+            },
+            check.stage,
+          ),
+        );
+      }
+      // Invariant 3 over every Verdict so far; each finding is shown once.
+      found.push(...satisfyFindings(after, kinds, contract));
+      for (const finding of found) {
+        if (!failures.includes(finding)) {
+          failures.push(finding);
+          say(`MISMATCH: ${finding}`);
+        }
+      }
+      say();
+      baseline = after;
+    }
+  } finally {
+    menu.close();
+  }
+  if (failures.length > 0) {
+    say(
+      `demo: ${String(failures.length)} MISMATCH(ES), do not present this run as correct:`,
+    );
+    for (const failure of failures) {
+      say(`  - ${failure}`);
+    }
+  }
+  return freeExitCode(failures);
+}
+
 function emitBeat(
   events: DemoEventSink,
   beat: 1 | 2 | 3 | 4,
@@ -1290,10 +1877,17 @@ export function revocationEdgeMismatches(
 }
 
 async function main(argv: string[]): Promise<void> {
-  const parsed = parseOptions(argv);
+  let parsed: Options | "help";
+  try {
+    parsed = parseOptions(argv);
+  } catch (error) {
+    // A refused flag starts nothing: the launcher's own refusals exit 2 too.
+    say(`demo: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(2);
+  }
   if (parsed === "help") {
     say(
-      "usage: production-change-demo.ts [--store postgres|memory] [--unattended] [--unannounced]",
+      "usage: production-change-demo.ts [--store postgres|memory] [--unattended] [--unannounced] [--free | --shuffle [N] [--seed S]] [--with-unannounced]",
     );
     return;
   }
@@ -1310,14 +1904,32 @@ async function main(argv: string[]): Promise<void> {
   const events = demoEventSink(hooks.events, (path, text) => {
     appendFileSync(path, text);
   });
+  if (parsed.mode.kind !== "beats") {
+    const refusal = modeRefusal(parsed, hooks);
+    if (refusal !== undefined) {
+      say(`demo: ${refusal}`);
+      process.exit(2);
+    }
+  }
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
-      void shutdown(signalExitCode(signal, parsed.unattended));
+      void shutdown(signalExitCode(signal, signalsUnattended(parsed)));
     });
   }
   process.on("exit", () => {
     session?.closeSync();
   });
+  if (parsed.mode.kind !== "beats") {
+    let code: number;
+    try {
+      code = await runAnyOrder(parsed, hooks);
+    } catch (error) {
+      say(`demo: ${error instanceof Error ? error.message : String(error)}`);
+      code = 1;
+    }
+    await shutdown(code);
+    return;
+  }
   const failures: string[] = [];
   let threw = false;
   try {

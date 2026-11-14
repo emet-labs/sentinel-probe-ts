@@ -29,6 +29,7 @@ const VALID: Record<Role, Record<string, Record<string, string>>> = {
     redeliver: {},
     "revocable-next": {},
     revoke: IDENTITY,
+    "deny-stalled": {},
   },
   broker: {
     status: {},
@@ -54,6 +55,7 @@ const VALID: Record<Role, Record<string, Record<string, string>>> = {
     },
     "execute-unapproved": { ...IDENTITY, handle: "approval-service" },
     "confirm-approval": { workflow: "change-revoked" },
+    "reconnect-approval": { approvalUrl: "http://127.0.0.1:9/v1/approvals" },
   },
 };
 

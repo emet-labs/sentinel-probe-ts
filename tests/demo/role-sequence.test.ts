@@ -133,6 +133,94 @@ describe("RoleSequence", () => {
     });
   });
 
+  it("widens a fresh epoch's one pending slot on its first allocation, so an approval and its revocation share E0", () => {
+    const sequence = new RoleSequence(manualClock(1_000n * MS));
+    expect(sequence.allocate(2)).toEqual({
+      epoch: 1_000n,
+      sequences: [1n, 2n],
+      opened: false,
+    });
+    expect(sequence.declaration()).toEqual({
+      sequenceEpoch: 1_000n,
+      lastEmitted: 2n,
+      completeThrough: 0n,
+    });
+    sequence.delivered(1_000n, 1n);
+    expect(sequence.declaration()).toEqual({
+      sequenceEpoch: 1_000n,
+      lastEmitted: 2n,
+      completeThrough: 1n,
+    });
+  });
+
+  it("snapshots and restores an epoch mid-delivery", () => {
+    const clock = manualClock(1_000n * MS);
+    const sequence = new RoleSequence(clock);
+    sequence.allocate();
+    expect(sequence.snapshot()).toEqual({
+      epoch: "1000",
+      lastEmitted: "1",
+      completeThrough: "0",
+      allocatedThrough: "1",
+      delivered: [],
+    });
+    const restored = RoleSequence.restore(clock, sequence.snapshot());
+    restored.delivered(1_000n, 1n);
+    expect(restored.declaration()).toEqual({
+      sequenceEpoch: 1_000n,
+      lastEmitted: 1n,
+      completeThrough: 1n,
+    });
+    expect(restored.allocate()).toEqual({
+      epoch: 1_001n,
+      sequences: [1n],
+      opened: true,
+    });
+  });
+
+  it("refuses a saved state that contradicts itself", () => {
+    const clock = manualClock(0n);
+    expect(() =>
+      RoleSequence.restore(clock, {
+        epoch: "5",
+        lastEmitted: "1",
+        completeThrough: "2",
+        allocatedThrough: "1",
+        delivered: ["1", "2"],
+      }),
+    ).toThrow(/saved sequence state/);
+    expect(() =>
+      RoleSequence.restore(clock, {
+        epoch: "x",
+        lastEmitted: "1",
+        completeThrough: "0",
+        allocatedThrough: "0",
+        delivered: [],
+      }),
+    ).toThrow(/saved sequence state/);
+  });
+
+  it("a fresh process after a saved epoch never reuses it, even on a pinned clock", () => {
+    expect(
+      RoleSequence.after(manualClock(1_000n * MS), 1_005n).declaration(),
+    ).toEqual({ sequenceEpoch: 1_006n, lastEmitted: 1n, completeThrough: 0n });
+    expect(
+      RoleSequence.after(manualClock(2_000n * MS), 1_005n).declaration(),
+    ).toEqual({ sequenceEpoch: 2_000n, lastEmitted: 1n, completeThrough: 0n });
+  });
+
+  it("reports each allocation, delivery and idle epoch through onChange", () => {
+    let calls = 0;
+    const sequence = new RoleSequence(manualClock(1_000n * MS), {
+      onChange: () => {
+        calls += 1;
+      },
+    });
+    sequence.delivered(sequence.allocate().epoch, 1n);
+    sequence.idleEpoch();
+    expect(calls).toBe(3);
+  });
+
   it("declares an idle epoch (0, 0), and the next allocation opens a new one", () => {
     const sequence = new RoleSequence(manualClock(1_000n * MS));
     sequence.delivered(sequence.allocate().epoch, 1n);

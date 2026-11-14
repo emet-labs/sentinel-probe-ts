@@ -36,6 +36,24 @@ export interface Declaration {
   completeThrough: bigint;
 }
 
+/**
+ * A role's sequence state as it is saved to disk, every number in decimal, so
+ * a restarted process can resume the epoch it stalled on (any-order demo).
+ */
+export interface SequenceState {
+  epoch: string;
+  lastEmitted: string;
+  completeThrough: string;
+  allocatedThrough: string;
+  /** Delivered slots of the current epoch, ascending. */
+  delivered: string[];
+}
+
+export interface RoleSequenceOptions {
+  /** Called after every allocation, delivery and idle epoch; never on construction. */
+  onChange?: () => void;
+}
+
 /** The slots one allocation reserved. */
 export interface Allocation {
   epoch: bigint;
@@ -49,6 +67,13 @@ export interface Allocation {
  *
  * - `E0` is the clock's Unix ms at construction, declared `(last_emitted 1,
  *   complete_through 0)`: one slot pending. The first allocation spends it.
+ * - A fresh, never-allocated epoch is widened by its first allocation: asked
+ *   for more slots than it declared, it raises `last_emitted` on the same
+ *   epoch instead of refusing, so an approval and its revocation can share
+ *   the barrier epoch. Admission allows it: the activation barrier pins only
+ *   `sequence_epoch` and `complete_through 0` (`compile/src/filter.rs`
+ *   `activation_watermarks_for`), and the ledger lets `last_emitted` grow in
+ *   an open epoch (`core/src/evidence.rs` `record_source`).
  * - An allocation on an epoch that holds a declared close opens
  *   `E' = max(E + 1, now ms)`: it never regresses and never reuses an epoch
  *   (#376, ADR-0035), even when the clock steps back. An allocation on an
@@ -64,26 +89,140 @@ export interface Allocation {
  */
 export class RoleSequence {
   private readonly clock: ProducerClock;
+  private readonly onChange: (() => void) | undefined;
   private epoch: bigint;
   private lastEmitted: bigint;
   private completeThrough: bigint;
   private allocatedThrough = 0n;
   private deliveredSlots = new Set<bigint>();
 
-  constructor(clock: ProducerClock) {
+  constructor(clock: ProducerClock, options: RoleSequenceOptions = {}) {
     this.clock = clock;
+    this.onChange = options.onChange;
     this.epoch = clock.nowNanos() / NANOS_PER_MS;
     this.lastEmitted = 1n;
     this.completeThrough = 0n;
   }
 
+  /**
+   * A sequence resumed from a saved state: the same epoch, its allocations
+   * and deliveries. Throws when the state contradicts itself.
+   */
+  static restore(
+    clock: ProducerClock,
+    state: SequenceState,
+    options: RoleSequenceOptions = {},
+  ): RoleSequence {
+    const decimal = (name: string, value: unknown): bigint => {
+      if (typeof value !== "string" || !/^\d+$/.test(value)) {
+        throw new Error(
+          `saved sequence state is inconsistent: ${name} ${JSON.stringify(value)} is not a non-negative decimal`,
+        );
+      }
+      return BigInt(value);
+    };
+    const epoch = decimal("epoch", state.epoch);
+    const lastEmitted = decimal("lastEmitted", state.lastEmitted);
+    const completeThrough = decimal("completeThrough", state.completeThrough);
+    const allocatedThrough = decimal(
+      "allocatedThrough",
+      state.allocatedThrough,
+    );
+    if (!Array.isArray(state.delivered)) {
+      throw new Error(
+        "saved sequence state is inconsistent: delivered is not a list",
+      );
+    }
+    const delivered = new Set<bigint>();
+    for (const slot of state.delivered) {
+      delivered.add(decimal("delivered slot", slot));
+    }
+    if (allocatedThrough > lastEmitted) {
+      throw new Error(
+        `saved sequence state is inconsistent: allocatedThrough ${allocatedThrough.toString()} exceeds lastEmitted ${lastEmitted.toString()}`,
+      );
+    }
+    for (const slot of delivered) {
+      if (slot < 1n || slot > allocatedThrough) {
+        throw new Error(
+          `saved sequence state is inconsistent: delivered slot ${slot.toString()} lies outside 1..${allocatedThrough.toString()}`,
+        );
+      }
+    }
+    let prefix = 0n;
+    while (delivered.has(prefix + 1n)) {
+      prefix += 1n;
+    }
+    if (prefix !== completeThrough) {
+      throw new Error(
+        `saved sequence state is inconsistent: completeThrough ${completeThrough.toString()} is not the delivered prefix ${prefix.toString()}`,
+      );
+    }
+    const sequence = new RoleSequence(clock, options);
+    sequence.epoch = epoch;
+    sequence.lastEmitted = lastEmitted;
+    sequence.completeThrough = completeThrough;
+    sequence.allocatedThrough = allocatedThrough;
+    sequence.deliveredSlots = delivered;
+    return sequence;
+  }
+
+  /**
+   * A fresh process after a saved epoch: `E0 = max(now ms, previous + 1)`,
+   * declared `(1, 0)`, so it never reuses the saved epoch, even on a pinned
+   * clock.
+   */
+  static after(
+    clock: ProducerClock,
+    previousEpoch: bigint,
+    options: RoleSequenceOptions = {},
+  ): RoleSequence {
+    const sequence = new RoleSequence(clock, options);
+    if (sequence.epoch <= previousEpoch) {
+      sequence.epoch = previousEpoch + 1n;
+    }
+    return sequence;
+  }
+
+  /** The state a restarted process resumes from ({@link RoleSequence.restore}). */
+  snapshot(): SequenceState {
+    return {
+      epoch: this.epoch.toString(),
+      lastEmitted: this.lastEmitted.toString(),
+      completeThrough: this.completeThrough.toString(),
+      allocatedThrough: this.allocatedThrough.toString(),
+      delivered: [...this.deliveredSlots]
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        .map((slot) => slot.toString()),
+    };
+  }
+
   allocate(n = 1): Allocation {
+    const allocation = this.allocateSlots(n);
+    this.onChange?.();
+    return allocation;
+  }
+
+  private allocateSlots(n: number): Allocation {
     if (!Number.isInteger(n) || n < 1) {
       throw new Error("allocate takes a positive slot count");
     }
     const count = BigInt(n);
     const unspent = this.lastEmitted - this.allocatedThrough;
     if (unspent >= count) {
+      return {
+        epoch: this.epoch,
+        sequences: this.take(count),
+        opened: false,
+      };
+    }
+    if (
+      this.allocatedThrough === 0n &&
+      this.completeThrough === 0n &&
+      this.lastEmitted > 0n
+    ) {
+      // A fresh epoch's first allocation widens its pending slot.
+      this.lastEmitted = count;
       return {
         epoch: this.epoch,
         sequences: this.take(count),
@@ -115,6 +254,7 @@ export class RoleSequence {
     while (this.deliveredSlots.has(this.completeThrough + 1n)) {
       this.completeThrough += 1n;
     }
+    this.onChange?.();
   }
 
   /** Opens `E'` declared `(0, 0)`: a declared close with nothing emitted. */
@@ -126,6 +266,7 @@ export class RoleSequence {
     }
     this.openEpoch();
     this.lastEmitted = 0n;
+    this.onChange?.();
     return this.epoch;
   }
 

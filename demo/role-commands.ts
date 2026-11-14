@@ -8,7 +8,10 @@
  * held to the `approve` command's list by {@link parseApprovalBody}.
  *
  * The one wiring value, the executor's `approvalUrl`, is forwarded byte for
- * byte from the approval role's own ready line.
+ * byte from the approval role's own ready line, at `connect` and, after the
+ * approval role restarts (any-order demo), at `reconnect-approval`.
+ * `deny-stalled` takes nothing: a resumed approval role fills the slot it
+ * saved.
  */
 
 export type Role = "approval" | "broker" | "executor";
@@ -49,6 +52,7 @@ export const COMMAND_KEYS: Readonly<
     redeliver: NONE,
     "revocable-next": NONE,
     revoke: IDENTITY_KEYS,
+    "deny-stalled": NONE,
   },
   broker: {
     status: NONE,
@@ -67,6 +71,7 @@ export const COMMAND_KEYS: Readonly<
     execute: ["workflow", "effectTarget", "effectOperation"],
     "execute-unapproved": [...IDENTITY_KEYS, "handle"],
     "confirm-approval": ["workflow"],
+    "reconnect-approval": ["approvalUrl"],
   },
 };
 
@@ -80,13 +85,15 @@ export type RoleCommand =
         | "flush"
         | "idle-epoch"
         | "redeliver"
-        | "revocable-next";
+        | "revocable-next"
+        | "deny-stalled";
     }
   | {
       cmd: "approve" | "grant" | "request-approval" | "lookalike" | "revoke";
       identity: Identity;
     }
   | { cmd: "confirm-approval"; workflow: string }
+  | { cmd: "reconnect-approval"; approvalUrl: string }
   | {
       cmd: "execute";
       workflow: string;
@@ -122,6 +129,7 @@ export function parseCommand(role: Role, line: string): RoleCommand {
     case "idle-epoch":
     case "redeliver":
     case "revocable-next":
+    case "deny-stalled":
       return { cmd };
     case "connect":
       return {
@@ -138,6 +146,8 @@ export function parseCommand(role: Role, line: string): RoleCommand {
       return { cmd, identity: identityOf(cmd, args) };
     case "confirm-approval":
       return { cmd, workflow: required(cmd, args, "workflow") };
+    case "reconnect-approval":
+      return { cmd, approvalUrl: required(cmd, args, "approvalUrl") };
     case "execute":
       return {
         cmd,

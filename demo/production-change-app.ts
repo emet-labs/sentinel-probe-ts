@@ -23,6 +23,20 @@
  * delivered approval-state Event for an identity and emits nothing; the
  * executor's `confirm-approval` names whatever it answers.
  *
+ * Restart (any-order demo): with a state directory
+ * (`SENTINEL_DEMO_ROLE_STATE_DIR`, `role-state.ts`) the role saves its
+ * sequence state, report instants, stalled request and last Event Filter
+ * after every change. Started again with `--resume`, the approval role
+ * reopens the Sequence Epoch it stalled on, and `deny-stalled` delivers an
+ * approval-kind Event whose decision is `denied` into that declared slot,
+ * then closes the epoch: Sentinel learns that change was not approved.
+ * Started again without `--resume`, it opens an epoch after the saved one.
+ * Either way it reloads the saved Filter, because periphery pushes the
+ * Filter only on publish. The executor's `reconnect-approval` points its
+ * next request at the restarted approval role; that URL is forwarded byte
+ * for byte from the new ready line. No command carries an id, epoch or
+ * sequence.
+ *
  * With `SENTINEL_DEMO_TIMING=1` (#474) the executor also stamps its own
  * monotonic clock around each `execute` and `execute-unapproved` export and
  * its closing completeness signal, and reads `GET /v1/verdicts` before the
@@ -44,7 +58,7 @@ import { readFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { toBinary } from "@bufbuild/protobuf";
+import { fromBinary, toBinary } from "@bufbuild/protobuf";
 import {
   diag,
   DiagLogLevel,
@@ -68,6 +82,7 @@ import {
 } from "../src/emission/span-to-event";
 import { applyFilter } from "../src/filter/apply-filter";
 import {
+  EventFilterSchema,
   ProducerCompletenessSignalSchema,
   Sensitivity,
 } from "../src/generated";
@@ -99,7 +114,16 @@ import {
   type ReportState,
 } from "./role-sequence";
 import { timingSwitch } from "./role-env";
+import {
+  ROLE_STATE_DIR_ENV,
+  readRoleState,
+  resumeRefusal,
+  writeRoleState,
+} from "./role-state";
 import type { ReplyTiming, Snapshot, VerdictRef } from "./verdict-timing";
+
+/** The decision a resumed approval role records for the request it stalled on. */
+export const DENIED_DECISION = "denied";
 
 /** The executor's bound on one approval request. A constant, not a setting. */
 export const APPROVAL_TIMEOUT_MS = 600_000;
@@ -177,6 +201,33 @@ export function parseRole(value: string | undefined): Role {
     return value;
   }
   throw new Error("role must be approval, broker, or executor");
+}
+
+/** The role and `--resume` from `process.argv.slice(2)`. */
+export function parseRoleArgs(argv: readonly string[]): {
+  role: Role;
+  resume: boolean;
+} {
+  const [first, ...rest] = argv;
+  const role = parseRole(first);
+  let resume = false;
+  for (const arg of rest) {
+    if (arg === "--resume" && !resume) {
+      resume = true;
+      continue;
+    }
+    throw new Error(`unknown role argument ${arg}`);
+  }
+  return { role, resume };
+}
+
+function decimal(text: string, what: string): bigint {
+  if (!/^\d+$/.test(text)) {
+    throw new Error(
+      `role state: ${what} ${JSON.stringify(text)} is not a decimal`,
+    );
+  }
+  return BigInt(text);
 }
 
 function actionIdentity(identity: Identity): string {
@@ -293,6 +344,10 @@ export interface RoleOptions {
   monotonic?: () => bigint;
   /** Diagnostics sink; default stderr. Never stdout. */
   diagnostics?: (line: string) => void;
+  /** Where the role saves its state; overrides `SENTINEL_DEMO_ROLE_STATE_DIR`. */
+  stateDir?: string;
+  /** Reopen the saved stalled epoch instead of starting after it (`--resume`). */
+  resume?: boolean;
 }
 
 export interface RoleInstance {
@@ -319,11 +374,66 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     ((line: string) => {
       process.stderr.write(`${role}: ${line}\n`);
     });
-  const sequence = new RoleSequence(clock);
-  const report: ReportState = {
-    lastReported: 0n,
-    activitySince: clock.nowNanos(),
-  };
+  const stateDir =
+    options.stateDir ??
+    (env[ROLE_STATE_DIR_ENV] === undefined || env[ROLE_STATE_DIR_ENV] === ""
+      ? undefined
+      : env[ROLE_STATE_DIR_ENV]);
+  const resume = options.resume ?? false;
+  if (resume && stateDir === undefined) {
+    throw new Error(`--resume needs ${ROLE_STATE_DIR_ENV}`);
+  }
+  const saved =
+    stateDir === undefined ? undefined : readRoleState(stateDir, role);
+  if (resume && saved === undefined) {
+    throw new Error(
+      `--resume found no saved state for ${role} in ${String(stateDir)}`,
+    );
+  }
+  if (resume && saved !== undefined) {
+    const refusal = resumeRefusal(saved);
+    if (refusal !== undefined) {
+      throw new Error(refusal);
+    }
+  }
+  const onChange = { onChange: save };
+  const sequence =
+    saved === undefined
+      ? new RoleSequence(clock, onChange)
+      : resume
+        ? RoleSequence.restore(clock, saved.sequence, onChange)
+        : RoleSequence.after(
+            clock,
+            RoleSequence.restore(clock, saved.sequence).declaration()
+              .sequenceEpoch,
+            onChange,
+          );
+  const report: ReportState =
+    resume && saved !== undefined
+      ? {
+          lastReported: decimal(
+            saved.report.lastReported,
+            "report.lastReported",
+          ),
+          activitySince: decimal(
+            saved.report.activitySince,
+            "report.activitySince",
+          ),
+        }
+      : { lastReported: 0n, activitySince: clock.nowNanos() };
+  /** The slot this role declared and stalled on, saved before it is reported. */
+  let stalledRequest: { slot: Slot; identity: Identity } | undefined;
+  /** A resumed role's stalled request, until `deny-stalled` fills its slot. */
+  let resumable: { slot: Slot; identity: Identity } | undefined =
+    resume && saved?.stalled != null
+      ? {
+          slot: {
+            epoch: decimal(saved.stalled.epoch, "stalled.epoch"),
+            sequence: decimal(saved.stalled.sequence, "stalled.sequence"),
+          },
+          identity: saved.stalled.identity,
+        }
+      : undefined;
   const shutdown = new AbortController();
   let base: string | undefined;
   let approvalUrl: string | undefined;
@@ -356,12 +466,21 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
   let sendsSinceDelivered: number | undefined;
 
   const inner = createFilterStore();
+  if (saved?.filter != null) {
+    // The saved Filter, before anything else: base is unset, so nothing posts.
+    inner.set(
+      fromBinary(EventFilterSchema, Buffer.from(saved.filter, "base64")),
+    );
+  }
   const filterStore: FilterStore = {
     get: () => inner.get(),
     getEpoch: () => inner.getEpoch(),
     shouldRefresh: (epoch) => inner.shouldRefresh(epoch),
     set: (filter) => {
       const changed = inner.set(filter);
+      if (changed) {
+        save();
+      }
       // The barrier acknowledgement: a new Filter epoch posts once; a
       // same-epoch re-push (advance-readiness) posts nothing.
       if (changed && base !== undefined) {
@@ -370,6 +489,36 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
       return changed;
     },
   };
+
+  /** Saves this role's state when it has a state directory; otherwise nothing. */
+  function save(): void {
+    if (stateDir === undefined) {
+      return;
+    }
+    const filter = inner.get();
+    const pending = stalledRequest ?? resumable;
+    writeRoleState(stateDir, {
+      version: 1,
+      role,
+      sequence: sequence.snapshot(),
+      report: {
+        lastReported: report.lastReported.toString(),
+        activitySince: report.activitySince.toString(),
+      },
+      stalled:
+        pending === undefined
+          ? null
+          : {
+              epoch: pending.slot.epoch.toString(),
+              sequence: pending.slot.sequence.toString(),
+              identity: pending.identity,
+            },
+      filter:
+        filter === undefined
+          ? null
+          : Buffer.from(toBinary(EventFilterSchema, filter)).toString("base64"),
+    });
+  }
 
   async function send(body: Uint8Array): Promise<number> {
     const filterEpoch = builtFilterEpoch.toString();
@@ -818,6 +967,14 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
       };
     }
     if (stalled !== undefined) reply.stalled = stalled;
+    if (resumable !== undefined) {
+      // What `deny-stalled` would deliver, so the driver can check it first.
+      reply.resumable = {
+        sequenceEpoch: resumable.slot.epoch.toString(),
+        sequenceNumber: resumable.slot.sequence.toString(),
+        identity: actionIdentity(resumable.identity),
+      };
+    }
     if (held !== undefined) {
       reply.held = {
         sequenceEpoch: held.slot.epoch.toString(),
@@ -926,6 +1083,33 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     return eventReply("revoke", event, named, outcome);
   }
 
+  /**
+   * `deny-stalled`: a resumed approval role delivers an approval-kind Event
+   * whose decision is `denied` into the slot it stalled on, then closes the
+   * epoch. The Filter admits the kind; `denied` does not discharge CAT-1.
+   */
+  async function denyStalled(): Promise<Record<string, unknown>> {
+    const pending = resumable;
+    if (pending === undefined) {
+      throw new Error(
+        "nothing is stalled: deny-stalled needs a role resumed from a stalled request",
+      );
+    }
+    requireConnected();
+    requireFilter();
+    const named = actionIdentity(pending.identity);
+    const event = plan(contract.approval_kind, pending.slot, named, {
+      decision: DENIED_DECISION,
+    });
+    const outcome = await delivering(() => deliverAndClose([event]));
+    if (outcome.delivery.delivered) {
+      resumable = undefined;
+      stalledRequest = undefined;
+      save();
+    }
+    return eventReply("deny-stalled", event, named, outcome);
+  }
+
   /** `POST /v1/approvals/status`: the latest approval-state Event. Emits nothing. */
   async function serveApprovalStatus(
     request: IncomingMessage,
@@ -1027,6 +1211,12 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
     const eventId = `${role}-${slot.epoch.toString()}-${slot.sequence.toString()}`;
     if (mode === "stall") {
       const d = sequence.declaration();
+      if (posted === 200) {
+        // Saved before the stall is reported: the driver kills on it, so
+        // the slot and identity must already be durable for a resume.
+        stalledRequest = { slot, identity };
+        save();
+      }
       // Reported only once the open declaration's post has returned (B1).
       stalled = {
         sequenceEpoch: d.sequenceEpoch.toString(),
@@ -1460,6 +1650,18 @@ export async function createRole(options: RoleOptions): Promise<RoleInstance> {
         return revoke(command.identity);
       case "confirm-approval":
         return confirmApproval(command.workflow);
+      case "deny-stalled":
+        return denyStalled();
+      case "reconnect-approval":
+        requireConnected();
+        if (!isLoopbackHttp(command.approvalUrl)) {
+          throw new Error("approvalUrl must be a loopback http URL");
+        }
+        if (approvalRequests.size > 0) {
+          throw new Error("an approval request is still pending");
+        }
+        approvalUrl = command.approvalUrl;
+        return { ok: true, cmd: "reconnect-approval" };
       case "flush": {
         const pending = held;
         if (pending === undefined) {
@@ -1735,7 +1937,8 @@ async function main(): Promise<void> {
   process.stdout.on("error", () => undefined);
   let instance: RoleInstance;
   try {
-    instance = await createRole({ role: parseRole(process.argv[2]) });
+    const { role, resume } = parseRoleArgs(process.argv.slice(2));
+    instance = await createRole({ role, resume });
   } catch (error) {
     write({ ready: false, error: message(error) });
     process.exit(1);

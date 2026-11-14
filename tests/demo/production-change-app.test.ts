@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { diag, DiagLogLevel, type DiagLogger } from "@opentelemetry/api";
 import {
@@ -11,10 +14,13 @@ import {
   vi,
 } from "vitest";
 import {
+  DENIED_DECISION,
   PARTIAL_SUCCESS_WARNING,
   createRole,
+  parseRoleArgs,
   type RoleInstance,
 } from "../../demo/production-change-app";
+import { readRoleState, writeRoleState } from "../../demo/role-state";
 import type { Role } from "../../demo/role-commands";
 import { REPO_ROOT, loadContract } from "../../demo/production-change-driver";
 import {
@@ -275,6 +281,8 @@ async function start(
     diagnostics?: string[];
     timing?: boolean;
     monotonic?: () => bigint;
+    stateDir?: string;
+    resume?: boolean;
   } = {},
 ): Promise<RoleInstance> {
   const instance = await createRole({
@@ -283,6 +291,8 @@ async function start(
     heartbeatMs: options.heartbeatMs ?? 0,
     diagnostics: (line) => options.diagnostics?.push(line),
     ...(options.timing === undefined ? {} : { timing: options.timing }),
+    ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+    ...(options.resume === undefined ? {} : { resume: options.resume }),
     ...(options.monotonic === undefined
       ? {}
       : { monotonic: options.monotonic }),
@@ -684,6 +694,28 @@ describe("production-change role (in process, against a fake periphery)", () => 
       ).toBeUndefined();
     });
 
+    it("revocable-next on a fresh E0: the approval and its revocation share the barrier epoch", async () => {
+      const approval = await start("approval");
+      await connected(approval, {}, WITH_REVOCATION);
+      await ask(approval, { cmd: "revocable-next" });
+      expect((await postApproval(approval)).body).toMatchObject({
+        ok: true,
+        eventId: `approval-${E0.toString()}-1`,
+        sequenceEpoch: E0.toString(),
+      });
+      expect(periphery.timeline.slice(-2)).toEqual([
+        "traces",
+        `logs ${E0.toString()}:2/1@2`,
+      ]);
+      expect(await ask(approval, { cmd: "revoke", ...IDENTITY })).toMatchObject(
+        { ok: true, eventId: `approval-${E0.toString()}-2` },
+      );
+      expect(periphery.timeline.slice(-2)).toEqual([
+        "traces",
+        `logs ${E0.toString()}:2/2@2`,
+      ]);
+    });
+
     it("revoke refuses an identity with no declared slot, and status 404s an unknown identity", async () => {
       const approval = await start("approval");
       await connected(approval, {}, WITH_REVOCATION);
@@ -738,6 +770,233 @@ describe("production-change role (in process, against a fake periphery)", () => 
         ok: true,
         parentEventId: revoked.eventId,
       });
+    });
+  });
+
+  describe("restart (any-order demo)", () => {
+    const STALLED = { ...IDENTITY, workflow: "change-approval-silent-1" };
+    const made: string[] = [];
+    /** A role state dir this test removes afterwards. */
+    const tempDir = (): string => {
+      const dir = mkdtempSync(join(tmpdir(), "sntl-role-"));
+      made.push(dir);
+      return dir;
+    };
+
+    afterEach(() => {
+      for (const dir of made.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("resume: a restarted approval delivers a denial into the slot it stalled on, then closes the epoch", async () => {
+      const stateDir = tempDir();
+      const first = await start("approval", { stateDir });
+      await connected(first);
+      expect((await postApproval(first)).status).toBe(200); // spends E0
+      await ask(first, { cmd: "stall-next" });
+      void postApproval(first, STALLED).catch(() => undefined);
+      await waitFor(
+        "the stall",
+        async () => (await ask(first, { cmd: "status" })).stalled !== undefined,
+      );
+      expect(readRoleState(stateDir, "approval")?.stalled).toEqual({
+        epoch: (E0 + 1n).toString(),
+        sequence: "1",
+        identity: STALLED,
+      });
+      await first.close(); // a crash: nothing is posted or exported
+      resetPeriphery();
+      const second = await start("approval", { stateDir, resume: true });
+      expect(
+        await ask(second, { cmd: "connect", base: periphery.base }),
+      ).toMatchObject({ ok: true, posts: [200] });
+      expect(periphery.logs.map((post) => decl(post.signal))).toEqual([
+        `${(E0 + 1n).toString()}:1/0@2`,
+      ]);
+      expect((await ask(second, { cmd: "status" })).resumable).toEqual({
+        sequenceEpoch: (E0 + 1n).toString(),
+        sequenceNumber: "1",
+        identity:
+          "actor=agent.remediation|target=service/payments|operation=deploy|parameters=image=payments:2|workflow=change-approval-silent-1",
+      });
+      expect(await ask(second, { cmd: "deny-stalled" })).toMatchObject({
+        ok: true,
+        cmd: "deny-stalled",
+        posts: [200],
+        eventId: `approval-${(E0 + 1n).toString()}-1`,
+        sequenceEpoch: (E0 + 1n).toString(),
+        sequenceNumber: "1",
+        identity:
+          "actor=agent.remediation|target=service/payments|operation=deploy|parameters=image=payments:2|workflow=change-approval-silent-1",
+      });
+      expect(periphery.traces).toHaveLength(1);
+      expect(periphery.traces[0]?.includes(Buffer.from(DENIED_DECISION))).toBe(
+        true,
+      );
+      expect(
+        periphery.traces[0]?.includes(Buffer.from(contract.decision_granted)),
+      ).toBe(false);
+      expect(periphery.timeline.slice(-2)).toEqual([
+        "traces",
+        `logs ${(E0 + 1n).toString()}:1/1@2`,
+      ]);
+      expect(await ask(second, { cmd: "deny-stalled" })).toMatchObject({
+        ok: false,
+        error:
+          "nothing is stalled: deny-stalled needs a role resumed from a stalled request",
+      });
+      expect((await postApproval(second)).body).toMatchObject({
+        ok: true,
+        eventId: `approval-${(E0 + 2n).toString()}-1`,
+      });
+    });
+
+    it("a fresh start with saved state acknowledges the saved Filter on an epoch after the saved one", async () => {
+      const stateDir = tempDir();
+      const first = await start("approval", { stateDir });
+      await connected(first);
+      await postApproval(first);
+      await first.close();
+      resetPeriphery();
+      const second = await start("approval", { stateDir });
+      expect(
+        await ask(second, { cmd: "connect", base: periphery.base }),
+      ).toMatchObject({ ok: true, posts: [200] });
+      expect(periphery.logs.map((post) => decl(post.signal))).toEqual([
+        `${(E0 + 1n).toString()}:1/0@2`,
+      ]);
+      expect((await ask(second, { cmd: "deny-stalled" })).ok).toBe(false);
+    });
+
+    it("resume without saved state is refused before the role is ready", async () => {
+      const clock = { nowNanos: () => PIN };
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          stateDir: tempDir(),
+          resume: true,
+        }),
+      ).rejects.toThrow(/no saved state for approval/);
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          env: {},
+          resume: true,
+        }),
+      ).rejects.toThrow(/SENTINEL_DEMO_ROLE_STATE_DIR/);
+    });
+
+    it("resume is refused before ready unless the saved stall is an allocated, undelivered slot of the saved epoch", async () => {
+      const stateDir = tempDir();
+      const first = await start("approval", { stateDir });
+      await connected(first);
+      await postApproval(first); // spends E0: saved, but nothing stalled
+      await first.close();
+      const clock = { nowNanos: () => PIN };
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          stateDir,
+          resume: true,
+        }),
+      ).rejects.toThrow(
+        "--resume found no stalled request in the saved state for approval",
+      );
+      const saved = readRoleState(stateDir, "approval");
+      if (saved === undefined) throw new Error("no saved state");
+      const identity = { ...IDENTITY, workflow: "change-approval-silent-1" };
+      writeRoleState(stateDir, {
+        ...saved,
+        stalled: { epoch: "1", sequence: "1", identity },
+      });
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          stateDir,
+          resume: true,
+        }),
+      ).rejects.toThrow(
+        `--resume refused: the saved stalled slot 1/1 is not on the saved Sequence Epoch ${E0.toString()}`,
+      );
+      writeRoleState(stateDir, {
+        ...saved,
+        stalled: { epoch: saved.sequence.epoch, sequence: "1", identity },
+      });
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          stateDir,
+          resume: true,
+        }),
+      ).rejects.toThrow(
+        `--resume refused: the saved stalled slot ${E0.toString()}/1 was already delivered`,
+      );
+      writeRoleState(stateDir, {
+        ...saved,
+        stalled: { epoch: saved.sequence.epoch, sequence: "2", identity },
+      });
+      await expect(
+        createRole({
+          role: "approval",
+          clock,
+          heartbeatMs: 0,
+          stateDir,
+          resume: true,
+        }),
+      ).rejects.toThrow(
+        `--resume refused: the saved stalled slot ${E0.toString()}/2 was never allocated on Sequence Epoch ${E0.toString()}`,
+      );
+    });
+
+    it("executor: reconnect-approval sends the next request to the restarted approval's URL", async () => {
+      const before = await approvalStub();
+      const after = await approvalStub();
+      const executor = await start("executor");
+      await connected(executor, { approvalUrl: before.url });
+      expect(
+        await ask(executor, {
+          cmd: "reconnect-approval",
+          approvalUrl: "http://example.com/v1/approvals",
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: "approvalUrl must be a loopback http URL",
+      });
+      expect(
+        await ask(executor, {
+          cmd: "reconnect-approval",
+          approvalUrl: after.url,
+        }),
+      ).toEqual({ ok: true, cmd: "reconnect-approval" });
+      expect(
+        (await ask(executor, { cmd: "request-approval", ...IDENTITY })).ok,
+      ).toBe(true);
+      expect([before.requests.length, after.requests.length]).toEqual([0, 1]);
+    });
+
+    it("parses the role and --resume from argv", () => {
+      expect(parseRoleArgs(["approval"])).toEqual({
+        role: "approval",
+        resume: false,
+      });
+      expect(parseRoleArgs(["approval", "--resume"])).toEqual({
+        role: "approval",
+        resume: true,
+      });
+      expect(() => parseRoleArgs(["approval", "--resum"])).toThrow(
+        "unknown role argument --resum",
+      );
     });
   });
 

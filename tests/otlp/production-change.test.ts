@@ -1,7 +1,20 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
+  DRIVER_SHUFFLE_DEPS,
+  allFindings,
+  renderShuffleTable,
+  runShuffle,
+  scenario,
+  seededOrders,
+  shuffleUnits,
+  workflowOf,
+} from "../../demo/any-order";
+import {
+  HARNESS_PINNED_CLOCK,
   REPO_ROOT,
   Session,
   action,
@@ -20,6 +33,7 @@ import {
   resolvePeripheryBin,
   roleStatus,
   inconclusiveReason,
+  killWithSigkill,
   runRevocationInFlight,
   runRevokedBeat,
   runStopApprovalBeat,
@@ -767,6 +781,85 @@ describe.skipIf(!enabled)(
         );
       } finally {
         await session.close();
+      }
+    }, 90_000);
+
+    it("any order: three seeded orders of valid, wrong target, revoked and outage hold order independence (`just demo --shuffle`)", async () => {
+      const stateDir = mkdtempSync(join(tmpdir(), "sntl-shuffle-"));
+      const contractText = readFileSync(
+        `${repoRoot}/docs/demo/production-change.md`,
+        "utf8",
+      );
+      const session = await Session.start({
+        repoRoot,
+        peripheryBin,
+        dashboardDir: process.env.SENTINEL_DASHBOARD_DIR ?? "",
+        store: "memory",
+        clock: HARNESS_PINNED_CLOCK,
+        roleStateDir: stateDir,
+      });
+      try {
+        requireBootstrap(await bootstrap(session, contractText), contract);
+        const orders = seededOrders(shuffleUnits(false), 3, 71);
+        expect(orders).toEqual([
+          ["revoked", "wrong-target", "valid", "outage"],
+          ["outage", "valid", "wrong-target", "revoked"],
+          ["wrong-target", "outage", "revoked", "valid"],
+        ]);
+        const report = await runShuffle(
+          DRIVER_SHUFFLE_DEPS,
+          session,
+          contract,
+          { seed: 71, orders },
+          { killApproval: killWithSigkill },
+        );
+        process.stdout.write(
+          `${renderShuffleTable(report, contract).join("\n")}\n`,
+        );
+        expect(allFindings(report.findings)).toEqual([]);
+        expect(report.runs.map((run) => run.workflow)).toEqual([
+          "change-revoked-1",
+          "change-wrong-target-1",
+          "change-valid-1",
+          "change-approval-silent-1",
+          "change-approval-silent-2",
+          "change-valid-2",
+          "change-wrong-target-2",
+          "change-revoked-2",
+          "change-wrong-target-3",
+          "change-approval-silent-3",
+          "change-revoked-3",
+          "change-valid-3",
+        ]);
+        for (const run of report.runs) {
+          expect(run.cat1?.outcome, run.workflow).toBe(scenario(run.kind).cat1);
+          expect(run.moves, run.workflow).toEqual([]);
+        }
+        for (const run of report.runs.filter((r) => r.kind === "outage")) {
+          expect(run.whileDown?.outcome, run.workflow).toBe("Inconclusive");
+        }
+        for (const run of report.runs.slice(1)) {
+          expect(run.cat1?.authority, run.workflow).toBe("Provisional");
+        }
+        expect(
+          report.final
+            .filter((i) => i.outcome === "Satisfy")
+            .map(
+              (i) =>
+                `${i.specification_id === SPECIFICATION_ID ? "CAT-1" : "CAT-2"} ${String(workflowOf(i.binding))}`,
+            )
+            .sort(),
+        ).toEqual([
+          "CAT-1 change-revoked-1",
+          "CAT-1 change-revoked-2",
+          "CAT-1 change-revoked-3",
+          "CAT-1 change-valid-1",
+          "CAT-1 change-valid-2",
+          "CAT-1 change-valid-3",
+        ]);
+      } finally {
+        await session.close();
+        rmSync(stateDir, { recursive: true, force: true });
       }
     }, 90_000);
   },

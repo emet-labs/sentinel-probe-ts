@@ -192,6 +192,19 @@ export interface UnitStepResult {
   whileDown?: VerdictItem;
   notes: string[];
   url: string;
+  /**
+   * The Event ids the roles reported for this run (approval, revocation,
+   * effect), for the control room to find them on `/v1/traces`. Optional so
+   * the tests' fake runners need not invent ids.
+   */
+  eventIds?: string[];
+}
+
+/** The defined ids among `ids`, in order and once each. */
+export function presentIds(ids: ReadonlyArray<string | undefined>): string[] {
+  return [
+    ...new Set(ids.filter((id): id is string => id !== undefined && id !== "")),
+  ];
 }
 
 type Outage = Required<BeatOptions> & { killApproval: KillApproval };
@@ -218,15 +231,34 @@ export const DRIVER_RUNNERS: UnitRunners<UnitSession> = {
         ? { expectVerdict: true }
         : { expectVerdict: true, wait: s.cfg.verdictWait },
     );
-    return { verdict: beat.verdict, notes: beat.notes, url: beat.url };
+    return {
+      verdict: beat.verdict,
+      notes: beat.notes,
+      url: beat.url,
+      eventIds: presentIds([beat.approvalEventId, beat.effectEventId]),
+    };
   },
   async wrongTarget(s, o) {
     const beat = await runWrongTargetBeat(s, undefined, o);
-    return { verdict: beat.verdict, notes: beat.notes, url: beat.url };
+    return {
+      verdict: beat.verdict,
+      notes: beat.notes,
+      url: beat.url,
+      eventIds: presentIds([beat.approvalEventId, beat.effectEventId]),
+    };
   },
   async revoked(s, o) {
     const beat = await runRevokedBeat(s, o);
-    return { verdict: beat.approvalVerdict, notes: beat.notes, url: beat.url };
+    return {
+      verdict: beat.approvalVerdict,
+      notes: beat.notes,
+      url: beat.url,
+      eventIds: presentIds([
+        beat.approvalEventId,
+        beat.revocationEventId,
+        beat.effectEventId,
+      ]),
+    };
   },
   async outage(s, o) {
     const unit = await runOutageUnit(s, o);
@@ -235,6 +267,12 @@ export const DRIVER_RUNNERS: UnitRunners<UnitSession> = {
       whileDown: unit.stop.verdict,
       notes: [...unit.stop.notes, ...unit.restart.notes],
       url: unit.restart.url,
+      eventIds: presentIds([
+        unit.stop.effectEventId,
+        typeof unit.restart.denial.eventId === "string"
+          ? unit.restart.denial.eventId
+          : undefined,
+      ]),
     };
   },
   async unannounced(s, o) {
@@ -243,6 +281,7 @@ export const DRIVER_RUNNERS: UnitRunners<UnitSession> = {
       verdict: unit.after,
       notes: unit.death.notes,
       url: unit.death.url,
+      eventIds: presentIds([unit.death.effectEventId]),
     };
   },
 };

@@ -36,6 +36,9 @@
  * exits 1 on any order dependence. `--free` is a menu a judge presses in any
  * order, repeats included. `--with-unannounced` adds the unannounced source
  * death to either, with the demo floors. Both honour `SENTINEL_DEMO_LISTEN`.
+ * `--free` also serves the `/demo` control room's control channel
+ * (`control-server.ts`) on `SENTINEL_DEMO_CONTROL_LISTEN`, 127.0.0.1:8090 by
+ * default: the same menu, pressed from the page or the terminal.
  *
  * The browser specs' opt-in hooks (#491), all off by default and refused
  * with exit 2 before anything starts: `SENTINEL_DEMO_CLOCK=pinned` and
@@ -77,6 +80,7 @@ import {
   renderUnitLine,
   runShuffle,
   runUnit,
+  presentIds,
   satisfyFindings,
   scenario,
   scoreboard,
@@ -136,6 +140,18 @@ import {
   type UnannouncedWaits,
   type VerdictItem,
 } from "./production-change-driver";
+import {
+  ControlState,
+  controlOrigins,
+  createControlInput,
+  mergeMenuInputs,
+  specificationOf,
+  startControlServer,
+  verdictRef,
+  type CancellableMenuInput,
+  type MenuSink,
+  type ProcessRow,
+} from "./control-server";
 import { evaluationSettled } from "./evaluation-queue";
 import { demoEventSink, type DemoEventSink } from "./demo-events";
 import {
@@ -751,8 +767,51 @@ export function roleStateDirFor(
   return { dir: makeTemp(), owned: true };
 }
 
+/** Where `--free` serves the control channel when nothing else is set. */
+export const DEFAULT_CONTROL_LISTEN = "127.0.0.1:8090";
+
+/**
+ * Where `--free` serves the `/demo` control room's control channel:
+ * `SENTINEL_DEMO_CONTROL_LISTEN`, else {@link DEFAULT_CONTROL_LISTEN}. A
+ * malformed value starts nothing.
+ */
+export function controlListen(env: NodeJS.ProcessEnv): {
+  host: string;
+  port: number;
+  listen: string;
+} {
+  const listen = env.SENTINEL_DEMO_CONTROL_LISTEN ?? DEFAULT_CONTROL_LISTEN;
+  try {
+    return { ...splitListen(listen), listen };
+  } catch (error) {
+    if (error instanceof DriverError) {
+      throw new DriverError(
+        `SENTINEL_DEMO_CONTROL_LISTEN must be host:port, got ${listen}`,
+      );
+    }
+    throw error;
+  }
+}
+
+/**
+ * The control room on periphery. The page reads 127.0.0.1:8090 by default,
+ * so any other control channel is named in the page's `?control=`.
+ */
+export function controlRoomUrl(
+  peripheryBase: string,
+  controlUrl: string,
+): string {
+  return controlUrl === `http://${DEFAULT_CONTROL_LISTEN}`
+    ? `${peripheryBase}/demo`
+    : `${peripheryBase}/demo?control=${encodeURIComponent(`${controlUrl}/`)}`;
+}
+
+/** The `--free` control room's state while it is open: every screen line is logged to it. */
+let controlLog: ControlState | undefined;
+
 function say(line = ""): void {
   process.stdout.write(`${line}\n`);
+  controlLog?.line(line);
 }
 
 function printVerdict(verdict: VerdictItem): void {
@@ -1399,6 +1458,75 @@ async function run(
   gate?.close();
 }
 
+/** Each child process with whether it is still running, for the control room. */
+function processRows(s: Session): ProcessRow[] {
+  return s.pids().map(({ name, pid }) => {
+    const proc =
+      name === "sentinel-periphery"
+        ? s.periphery.proc
+        : Object.values(s.roles).find((role) => role.role === name)?.proc;
+    return { name, pid, running: proc !== undefined && isRunning(proc) };
+  });
+}
+
+/** Refuses a busy control port, naming the variable that moves it. */
+async function assertControlPortFree(at: {
+  host: string;
+  port: number;
+  listen: string;
+}): Promise<void> {
+  try {
+    await assertPortFree(at.host, at.port);
+  } catch (error) {
+    if (error instanceof DriverError) {
+      throw new DriverError(
+        `${at.listen}, the control room's port, is already in use. Stop the process holding it (lsof -nP -iTCP:${String(at.port)} -sTCP:LISTEN), or set SENTINEL_DEMO_CONTROL_LISTEN.`,
+      );
+    }
+    throw error;
+  }
+}
+
+/** The `--free` control room while it is open: its state, its HTTP input, its server. */
+interface ControlRoom {
+  state: ControlState;
+  input: CancellableMenuInput & MenuSink;
+  close(): Promise<void>;
+}
+
+/**
+ * Serves the control channel for `s` and logs every screen line to it from
+ * here on, until {@link ControlRoom.close}.
+ */
+async function openControlRoom(
+  s: Session,
+  contract: Contract,
+  listen: string,
+): Promise<ControlRoom> {
+  const state = new ControlState();
+  const input = createControlInput();
+  const server = await startControlServer({
+    listen,
+    state,
+    input,
+    processes: () => processRows(s),
+    allowedOrigins: controlOrigins(s.base),
+    kill: () => s.roles.approval.proc.kill("SIGKILL"),
+    specification: specificationOf(contract),
+    periphery: s.base,
+  });
+  controlLog = state;
+  say(`Control room: ${controlRoomUrl(s.base, server.url)}`);
+  return {
+    state,
+    input,
+    close: async () => {
+      controlLog = undefined;
+      await server.close();
+    },
+  };
+}
+
 /**
  * The `beat` event: the Verdict's id and page, and for beats 1 to 3 the
  * approval Event the beat is about. Written after the beat's own checks, so a
@@ -1407,8 +1535,9 @@ async function run(
 /**
  * The any-order modes (`--free`, `--shuffle`): the same preflight as the
  * four-beat demo, a session whose roles save their state (so the approval can
- * be restarted), bootstrap, then the menu or the proof run. Returns the exit
- * code.
+ * be restarted), bootstrap, then the menu or the proof run. `--free` also
+ * refuses a busy control port before anything starts, and serves the control
+ * room once bootstrap is done. Returns the exit code.
  */
 async function runAnyOrder(
   options: Options,
@@ -1426,7 +1555,16 @@ async function runAnyOrder(
     mode.kind === "free" || mode.withUnannounced
       ? applyUnannouncedDefaults(process.env)
       : undefined;
+  const control = mode.kind === "free" ? controlListen(process.env) : undefined;
+  if (control !== undefined && control.port === port) {
+    throw new DriverError(
+      `SENTINEL_DEMO_CONTROL_LISTEN (${control.listen}) and SENTINEL_DEMO_LISTEN (${listen}) name the same port; give the control room its own`,
+    );
+  }
   await assertPortFree(host, port);
+  if (control !== undefined) {
+    await assertControlPortFree(control);
+  }
   const peripheryBin = resolvePeripheryBin(process.env, REPO_ROOT);
   if (!existsSync(peripheryBin)) {
     throw new DriverError(
@@ -1504,7 +1642,11 @@ async function runAnyOrder(
           },
         };
   if (mode.kind === "free") {
-    return runFree(s, contract, mode.withUnannounced, unannounced);
+    if (control === undefined) {
+      throw new DriverError("--free checks its control port before it starts");
+    }
+    const room = await openControlRoom(s, contract, control.listen);
+    return runFree(s, contract, mode.withUnannounced, unannounced, room);
   }
   const seed = mode.seed ?? randomSeed();
   const orders = seededOrders(
@@ -1550,14 +1692,19 @@ async function runAnyOrder(
  * Each press is checked against its scenario's expected outcomes and
  * invariant 3; a miss is shown as MISMATCH. Returns 1 at q once any MISMATCH
  * or CHANGED earlier Verdict was shown, else 0; 1 when a step failed.
+ *
+ * The menu reads the terminal and `room`'s HTTP presses alike, and reports
+ * each transition to `room.state`; `room` is closed when the menu ends.
  */
 async function runFree(
   s: Session,
   contract: Contract,
   withUnannounced: boolean,
   unannounced: UnannouncedWaits | undefined,
+  room: ControlRoom,
 ): Promise<number> {
-  const menu = createMenuInput(process.stdin);
+  const menu = mergeMenuInputs(createMenuInput(process.stdin), room.input);
+  const control = room.state;
   let state: FreeState = {
     approvalDown: false,
     downWorkflow: undefined,
@@ -1572,11 +1719,15 @@ async function runFree(
   const kinds = new Map<string, ScenarioKind>();
   /** Each outage's CAT-1 while the approval was down, for its settled check. */
   const whileDown = new Map<string, VerdictItem>();
+  /** Each outage's Event ids, so its restart record names them too. */
+  const outageEvents = new Map<string, string[]>();
   let presses = 0;
   let baseline = await settledSnapshot(s.base);
+  control.baseline(baseline);
   /** The four-beat wording: kill it from another terminal, or press Enter. */
   const presenterKill: StopApprovalHooks = {
     approvalDeclared: (pid, declared) => {
+      control.awaitingKill(pid, declared);
       say(
         `  The approval service (pid ${String(pid)}) has declared sequence ${declared.lastEmitted} on epoch ${declared.sequenceEpoch} and neither delivered it nor replied.`,
       );
@@ -1594,6 +1745,7 @@ async function runFree(
           await approval.exited;
         }),
       ]);
+      control.killDone();
       say(`  pid ${String(approval.pid)} has exited.`);
     },
   };
@@ -1607,6 +1759,7 @@ async function runFree(
       for (const line of renderMenu(freeMenu(state))) {
         say(line);
       }
+      control.menu(state);
       const pressed = await readPress(menu, state, () =>
         isRunning(s.roles.approval.proc),
       );
@@ -1627,6 +1780,11 @@ async function runFree(
       /** The scenario this press checks, and at which stage. */
       let check: { kind: ScenarioKind; stage: "settled" | "down" } | undefined;
       const notes: string[] = [];
+      /** The Event ids this press's roles reported, for the control room. */
+      const eventIds: string[] = [];
+      const item = choice.item;
+      const label =
+        freeMenu(state).find((entry) => entry.item === item)?.label ?? item;
       presses += 1;
       try {
         switch (choice.item) {
@@ -1636,6 +1794,7 @@ async function runFree(
           case "unannounced": {
             const kind = choice.item;
             own = ids.next(scenario(kind).workflowBase);
+            control.pressStarted(item, label, own);
             say(`${scenario(kind).label} (${own}):`);
             const outcome = await runUnit(DRIVER_RUNNERS, s, kind, {
               workflow: own,
@@ -1647,11 +1806,13 @@ async function runFree(
             order.push(own);
             kinds.set(own, kind);
             check = { kind, stage: "settled" };
+            eventIds.push(...(outcome.eventIds ?? []));
             notes.push(...outcome.notes, `Open: ${outcome.url}`);
             break;
           }
           case "stop": {
             own = ids.next("change-approval-silent");
+            control.pressStarted(item, label, own);
             say(`Stop approval and act anyway (${own}):`);
             const beat = await runStopApprovalBeat(
               s,
@@ -1663,6 +1824,8 @@ async function runFree(
             order.push(own);
             kinds.set(own, "outage");
             check = { kind: "outage", stage: "down" };
+            eventIds.push(...presentIds([beat.effectEventId]));
+            outageEvents.set(own, [...eventIds]);
             state = { ...state, approvalDown: true, downWorkflow: own };
             notes.push(
               ...beat.notes,
@@ -1672,11 +1835,20 @@ async function runFree(
             break;
           }
           case "restart": {
+            control.pressStarted(item, label, state.downWorkflow ?? null);
             if (state.downWorkflow !== undefined) {
               own = state.downWorkflow;
               say(`Restart approval (settles ${own}):`);
               const restart = await runApprovalRestart(s, own);
               check = { kind: "outage", stage: "settled" };
+              eventIds.push(
+                ...presentIds([
+                  ...(outageEvents.get(own) ?? []),
+                  typeof restart.denial.eventId === "string"
+                    ? restart.denial.eventId
+                    : undefined,
+                ]),
+              );
               notes.push(...restart.notes, `Open: ${restart.url}`);
             } else {
               say("Restart approval (no outage to settle):");
@@ -1715,15 +1887,18 @@ async function runFree(
         );
       }
       const found: string[] = [];
-      if (own !== undefined && check !== undefined) {
-        const workflow = own;
-        const of = (specificationId: string) =>
-          after.find(
-            (item) =>
-              item.specification_id === specificationId &&
-              bindsWorkflow(item.binding, workflow),
-          );
-        const cat1 = of(contract.specification_id);
+      const workflow = own;
+      const of = (specificationId: string) =>
+        workflow === undefined
+          ? undefined
+          : after.find(
+              (verdict) =>
+                verdict.specification_id === specificationId &&
+                bindsWorkflow(verdict.binding, workflow),
+            );
+      const cat1 = of(contract.specification_id);
+      const cat2 = of(contract.revocation.specification_id);
+      if (workflow !== undefined && check !== undefined) {
         if (check.stage === "down" && cat1 !== undefined) {
           whileDown.set(workflow, cat1);
         }
@@ -1734,7 +1909,7 @@ async function runFree(
             `${scenario(check.kind).label} (${workflow}, press ${String(presses)})`,
             {
               cat1,
-              cat2: of(contract.revocation.specification_id),
+              cat2,
               ...(down === undefined ? {} : { whileDown: down }),
             },
             check.stage,
@@ -1743,17 +1918,35 @@ async function runFree(
       }
       // Invariant 3 over every Verdict so far; each finding is shown once.
       found.push(...satisfyFindings(after, kinds, contract));
+      const shown: string[] = [];
       for (const finding of found) {
         if (!failures.includes(finding)) {
           failures.push(finding);
+          shown.push(finding);
           say(`MISMATCH: ${finding}`);
         }
       }
       say();
+      control.pressDone(
+        {
+          item,
+          label,
+          workflow: workflow ?? null,
+          cat1: verdictRef(cat1),
+          cat2: verdictRef(cat2),
+          notes,
+          event_ids: eventIds,
+          findings: shown,
+          moved: moves.map((move) => move.id),
+        },
+        after,
+      );
       baseline = after;
     }
   } finally {
+    control.stopped();
     menu.close();
+    await room.close();
   }
   if (failures.length > 0) {
     say(

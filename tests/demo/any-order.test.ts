@@ -883,3 +883,10 @@ describe("--free menu", () => {
     ).toContain("No earlier Verdict changed.");
   });
 });
+
+describe("presentIds", () => {
+  it("keeps the defined ids once each, in order", async () => {
+    const { presentIds } = await import("../../demo/any-order");
+    expect(presentIds(["a", undefined, "b", "", "a"])).toEqual(["a", "b"]);
+  });
+});

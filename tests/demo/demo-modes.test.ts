@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
+  controlListen,
+  controlRoomUrl,
   createMenuInput,
   modeRefusal,
   parseOptions,
@@ -12,6 +14,7 @@ import {
 } from "../../demo/production-change-demo";
 import { AUTHORITY_NOTE } from "../../demo/any-order";
 import {
+  DriverError,
   HARNESS_PINNED_CLOCK,
   REPO_ROOT,
   SDK_ROOT,
@@ -174,6 +177,41 @@ describe("--free menu input", () => {
   });
 });
 
+describe("--free control port", () => {
+  it("listens on 127.0.0.1:8090 unless SENTINEL_DEMO_CONTROL_LISTEN says otherwise", () => {
+    expect(controlListen({})).toEqual({
+      host: "127.0.0.1",
+      port: 8090,
+      listen: "127.0.0.1:8090",
+    });
+    expect(
+      controlListen({ SENTINEL_DEMO_CONTROL_LISTEN: "127.0.0.1:9001" }),
+    ).toEqual({ host: "127.0.0.1", port: 9001, listen: "127.0.0.1:9001" });
+  });
+
+  it("refuses a malformed SENTINEL_DEMO_CONTROL_LISTEN", () => {
+    for (const listen of ["nope", "127.0.0.1:0", "127.0.0.1:70000", ""]) {
+      expect(() =>
+        controlListen({ SENTINEL_DEMO_CONTROL_LISTEN: listen }),
+      ).toThrow(DriverError);
+    }
+    expect(() =>
+      controlListen({ SENTINEL_DEMO_CONTROL_LISTEN: "nope" }),
+    ).toThrow("SENTINEL_DEMO_CONTROL_LISTEN must be host:port, got nope");
+  });
+
+  it("names a non-default control channel in the control room's address", () => {
+    expect(
+      controlRoomUrl("http://127.0.0.1:8080", "http://127.0.0.1:8090"),
+    ).toBe("http://127.0.0.1:8080/demo");
+    expect(
+      controlRoomUrl("http://127.0.0.1:18620", "http://127.0.0.1:9001"),
+    ).toBe(
+      "http://127.0.0.1:18620/demo?control=http%3A%2F%2F127.0.0.1%3A9001%2F",
+    );
+  });
+});
+
 describe("any-order documentation", () => {
   it("documents both any-order modes and their test steps", () => {
     const doc = readFileSync(
@@ -187,6 +225,8 @@ describe("any-order documentation", () => {
       "not convicted",
       "Restart approval",
       AUTHORITY_NOTE,
+      "/demo",
+      "SENTINEL_DEMO_CONTROL_LISTEN",
     ]) {
       expect(doc).toContain(needle);
     }

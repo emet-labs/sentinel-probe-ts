@@ -209,6 +209,45 @@ describe("OTel bridge with a sequence allocator", () => {
     expect(allocator.declaration().completeThrough).toBe(3n);
   });
 
+  it("counts every hook entry as an attempt, a failed one included (C1)", async () => {
+    const allocator = createSequenceAllocator({ clock: manualClock(E) });
+    const failing: SequenceAllocator = {
+      ...allocator,
+      allocate() {
+        throw new Error("allocation failed after the attempt was counted");
+      },
+    };
+    const { probe } = await emit([{ status: 200 }], failing, (tracer) => {
+      expect(() =>
+        tracer.tracer.startSpan(CHARGE, {
+          attributes: hostAttributes("charge-1"),
+        }),
+      ).not.toThrow();
+    });
+    expect(probe).toBeDefined();
+    expect(allocator.declaration()).toMatchObject({
+      lastEmitted: 0n,
+      attempted: 1n,
+    });
+  });
+
+  it("does not count an attempt for a span that carries its own slot", async () => {
+    const allocator = createSequenceAllocator({ clock: manualClock(E) });
+    const reserved = allocator.allocate();
+    await emit([{ status: 200 }], allocator, (probe) => {
+      probe.tracer
+        .startSpan(CHARGE, {
+          attributes: {
+            ...hostAttributes("charge-1"),
+            "sentinel.sequence.epoch": Number(reserved.epoch),
+            "sentinel.sequence.number": Number(reserved.number),
+          },
+        })
+        .end();
+    });
+    expect(allocator.declaration().attempted).toBe(0n);
+  });
+
   it("leaves a host-stamped slot alone and marks it", async () => {
     const allocator = createSequenceAllocator({ clock: manualClock(E) });
     const reserved = allocator.allocate();

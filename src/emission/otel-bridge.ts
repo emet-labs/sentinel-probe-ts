@@ -190,6 +190,12 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
         (span.attributes[SEQUENCE_EPOCH_ATTRIBUTE] === undefined ||
           span.attributes[SEQUENCE_NUMBER_ATTRIBUTE] === undefined)
       ) {
+        // C1 limit: a span the sampler drops never reaches this processor (OTel
+        // creates a non-recording span and skips onStart), so its attempt is
+        // invisible here. Probes must keep the sampler at always-on.
+        // C1: the first call of the hook entry, before any slot exists, so an
+        // attempt that fails below is still counted in a readable epoch.
+        this.sequence.noteAttempt();
         const slot = this.sequence.allocate();
         span.setAttribute(SEQUENCE_EPOCH_ATTRIBUTE, Number(slot.epoch));
         span.setAttribute(SEQUENCE_NUMBER_ATTRIBUTE, Number(slot.number));

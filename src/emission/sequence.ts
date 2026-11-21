@@ -11,10 +11,22 @@
  * it. A slot the Event Filter dropped is FILTERED and does not advance
  * `complete_through` until #542 lands; its range is kept in `filtered`.
  *
- * A declared close (`complete_through == last_emitted`) seals the epoch:
- * Sentinel refuses an epoch that advances after its close. The next
+ * A declared close (`complete_through == last_emitted` AND
+ * `attempted == last_emitted`) seals the epoch (C2, amended 2026-11-15): a
+ * heartbeat that runs between a hook entry's `noteAttempt()` and its
+ * `allocate()` sees `attempted > last_emitted` and must not seal, so a sealed
+ * epoch never has `attempted > last_emitted`. Sentinel refuses an epoch that advances after its close. The next
  * allocation therefore opens `max(epoch + 1, clock Unix ms)`. The roll is
  * lazy, so an idle source keeps its closed epoch until it emits again.
+ *
+ * Epoch chain (ADR-0024 amendment, `formal/wire-spec.md` section 5). Every hook
+ * entry calls `noteAttempt()` first: it rolls a sealed epoch exactly as
+ * `allocate()` would, then counts the attempt in the current epoch, before
+ * any slot exists, so an attempt whose `allocate()` never happens is still
+ * visible as `attempted > lastEmitted` (C1). The declaration that first
+ * closes an epoch stamps `sealedAt` in the same step (C2); a roll links the
+ * new epoch to its predecessor and keeps the closing declaration (C3).
+ * `attempted` is never persisted (C4). One allocator per source identity (C6).
  *
  * JavaScript is single-threaded and no method awaits, so each method is one
  * atomic step; an allocation and a `declare()` cannot interleave.
@@ -46,6 +58,12 @@ export interface EpochDeclaration {
   epoch: bigint;
   lastEmitted: bigint;
   completeThrough: bigint;
+  /** The epoch this one followed, when known. Absent means unknown. */
+  predecessorEpoch?: bigint | undefined;
+  /** Producer Unix nanoseconds of the first closing declaration; absent while open. */
+  sealedAt?: bigint | undefined;
+  /** Hook entries counted before slot allocation. Absent on a legacy source. */
+  attempted?: bigint | undefined;
 }
 
 /** The current epoch's declaration, and the final one of the epoch before it. */
@@ -80,7 +98,12 @@ export class SequenceError extends Error {
 }
 
 export interface SequenceAllocator {
-  /** Allocate the next slot, opening a new epoch first if the current one is sealed. */
+  /**
+   * Count one hook entry. Call first on every hook entry, before filtering,
+   * serialization or `allocate()`. Rolls a sealed epoch as `allocate()` would.
+   */
+  noteAttempt(): void;
+  /** Allocate the next slot, opening a new epoch first if the current one is sealed. Never counts an attempt. */
   allocate(): SequenceSlot;
   /** The slot's Event reached Sentinel (HTTP 2xx and zero rejected spans). */
   markExported(slot: SequenceSlot): void;
@@ -92,8 +115,13 @@ export interface SequenceAllocator {
   highestAllocated(): bigint;
   /** Read-only snapshot. */
   declaration(): SequenceDeclaration;
-  /** Snapshot for a completeness signal; seals the epoch when it is a close. */
-  declare(): SequenceDeclaration;
+  /**
+   * Snapshot for a completeness signal; seals the epoch when it is a close.
+   * `sealedAtNanos` is the producer clock reading the caller's row will carry
+   * as `producer_reported_at`; it defaults to the allocator's clock. It is
+   * recorded only by the first sealing declaration and never moves.
+   */
+  declare(sealedAtNanos?: bigint): SequenceDeclaration;
 }
 
 type SlotState = "in-flight" | "exported" | "failed" | "filtered";
@@ -130,6 +158,34 @@ export function createSequenceAllocator(
   let states = new Map<bigint, SlotState>();
   let filteredSlots = new Map<bigint, bigint>();
   let previous: EpochDeclaration | undefined;
+  let attempted = 0n;
+  let sealedAt: bigint | undefined;
+  let predecessor: bigint | undefined = previousEpoch;
+
+  function rollIfSealed(): void {
+    if (!sealed) {
+      return;
+    }
+    const rolled = max(nextEpoch(epoch, "epoch"), clockMillis(clock));
+    const next = checkedEpoch(rolled, "epoch");
+    previous = {
+      epoch,
+      lastEmitted: last,
+      completeThrough,
+      predecessorEpoch: predecessor,
+      sealedAt,
+      attempted,
+    };
+    predecessor = epoch;
+    epoch = next;
+    last = 0n;
+    completeThrough = 0n;
+    attempted = 0n;
+    sealedAt = undefined;
+    states = new Map();
+    filteredSlots = new Map();
+    sealed = false;
+  }
 
   function pending(slot: SequenceSlot): SlotState | undefined {
     if (
@@ -155,23 +211,21 @@ export function createSequenceAllocator(
       epoch,
       lastEmitted: last,
       completeThrough,
+      predecessorEpoch: predecessor,
+      sealedAt,
+      attempted,
       filtered: filteredRanges(filteredSlots),
       previous: previous === undefined ? undefined : { ...previous },
     };
   }
 
   return {
+    noteAttempt(): void {
+      rollIfSealed();
+      attempted += 1n;
+    },
     allocate(): SequenceSlot {
-      if (sealed) {
-        const rolled = max(nextEpoch(epoch, "epoch"), clockMillis(clock));
-        previous = { epoch, lastEmitted: last, completeThrough };
-        epoch = checkedEpoch(rolled, "epoch");
-        last = 0n;
-        completeThrough = 0n;
-        states = new Map();
-        filteredSlots = new Map();
-        sealed = false;
-      }
+      rollIfSealed();
       if (last >= SEQUENCE_MAX) {
         throw new SequenceError(
           "sequence-overflow",
@@ -207,12 +261,14 @@ export function createSequenceAllocator(
       return last;
     },
     declaration,
-    declare(): SequenceDeclaration {
-      const declared = declaration();
-      if (completeThrough === last) {
+    declare(sealedAtNanos?: bigint): SequenceDeclaration {
+      // C2 (amended): seal only when no hook entry is between noteAttempt()
+      // and allocate(), i.e. attempted == last. Otherwise the row stays open.
+      if (completeThrough === last && attempted <= last) {
         sealed = true;
+        sealedAt ??= sealedAtNanos ?? clock.nowUnixNanos();
       }
-      return declared;
+      return declaration();
     },
   };
 }

@@ -40,6 +40,11 @@ const signalSchema = z
     reported_at_ns: uint,
     activity_since_ns: uint,
     restates_previous: z.boolean(),
+    // Epoch-chain fields 8-11: asserted only when a vector lists them.
+    attempted: uint.optional(),
+    predecessor_epoch: optionalUint.optional(),
+    sealed_at_ns: optionalUint.optional(),
+    superseded: z.boolean().optional(),
   })
   .strict();
 const rangeSchema = z
@@ -62,7 +67,7 @@ const reportStep = z
 const stepSchema = z.union([
   z
     .object({
-      op: z.literal("allocate"),
+      op: z.enum(["allocate", "allocate_pending"]),
       expect: z.object({ epoch: uint, number: uint }).strict(),
     })
     .strict(),
@@ -84,7 +89,7 @@ const stepSchema = z.union([
     .strict(),
   z.object({ op: z.literal("set_filter_epoch"), epoch: optionalUint }).strict(),
   z.object({ op: z.literal("clock"), unix_ms: uint }).strict(),
-  z.object({ op: z.enum(["idle", "active"]) }).strict(),
+  z.object({ op: z.enum(["idle", "active", "attempt"]) }).strict(),
   reportStep,
   z
     .object({
@@ -198,6 +203,41 @@ function expectSignal(
       `${label} nanoseconds`,
     ).toBe(BigInt(nanos));
   }
+  if (expected.attempted !== undefined) {
+    expect(decoded.attempted, `${label} attempted`).toBe(
+      BigInt(expected.attempted),
+    );
+  }
+  if (expected.predecessor_epoch !== undefined) {
+    expect(decoded.predecessorEpoch, `${label} predecessor_epoch`).toBe(
+      expected.predecessor_epoch === null
+        ? undefined
+        : BigInt(expected.predecessor_epoch),
+    );
+  }
+  if (expected.sealed_at_ns !== undefined) {
+    const sealed = decoded.sealedAt;
+    expect(
+      sealed?.nanoseconds === undefined
+        ? undefined
+        : int128ToBigint(sealed.nanoseconds),
+      `${label} sealed_at`,
+    ).toBe(
+      expected.sealed_at_ns === null
+        ? undefined
+        : BigInt(expected.sealed_at_ns),
+    );
+    if (sealed !== undefined) {
+      expect(sealed.clockDomainId, `${label} sealed_at clock`).toBe("unix");
+      expect(sealed.uncertaintyNanoseconds, `${label} sealed_at u`).toBe(0n);
+    }
+  }
+  if (expected.superseded !== undefined) {
+    // `false` means absent: the SDK never sends an explicit false.
+    expect(decoded.superseded, `${label} superseded`).toBe(
+      expected.superseded ? true : undefined,
+    );
+  }
 }
 
 /** Re-encoded with the earlier signal's report instant, is it the same bytes? */
@@ -278,16 +318,30 @@ async function runScenario(scenario: Scenario): Promise<void> {
     await runStep(step, label);
   }
 
+  /** One hook entry: the attempt is counted first (C1), then the slot. */
+  function hookEntry(): { epoch: bigint; number: bigint } {
+    allocator.noteAttempt();
+    return allocator.allocate();
+  }
+
   async function runStep(step: Step, label: string): Promise<void> {
     switch (step.op) {
+      case "allocate_pending":
+        // The Allocate half of a hook entry whose `attempt` already counted it.
+        if (!("expect" in step)) throw new Error(`${label}: needs expect`);
+        expect(allocator.allocate(), label).toEqual({
+          epoch: BigInt(step.expect.epoch),
+          number: BigInt(step.expect.number),
+        });
+        return;
       case "allocate":
         if ("expect" in step) {
-          expect(allocator.allocate(), label).toEqual({
+          expect(hookEntry(), label).toEqual({
             epoch: BigInt(step.expect.epoch),
             number: BigInt(step.expect.number),
           });
         } else {
-          expect(() => allocator.allocate(), label).toThrow(SequenceError);
+          expect(() => hookEntry(), label).toThrow(SequenceError);
         }
         return;
       case "export_ok":
@@ -308,6 +362,10 @@ async function runScenario(scenario: Scenario): Promise<void> {
         return;
       case "clock":
         clock.ms = BigInt(step.unix_ms);
+        return;
+      case "attempt":
+        // A hook entry that fails before allocation: counted, no slot.
+        allocator.noteAttempt();
         return;
       case "idle":
         heartbeat.declareIdle();

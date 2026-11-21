@@ -241,6 +241,10 @@ const otlpSuite = z
               occurrence_ns: uint,
               uncertainty_nanoseconds: uint,
               activity: z.enum(["active", "idle"]),
+              predecessor_epoch: uint.optional(),
+              sealed_at_ns: uint.optional(),
+              superseded: z.boolean().optional(),
+              attempted: uint.optional(),
             })
             .strict()
             .optional(),
@@ -587,6 +591,26 @@ describe("shared Probe SDK conformance vectors", () => {
         ).toBe(BigInt(want.occurrence_ns));
         expect(when?.uncertaintyNanoseconds ?? 0n, vector.id).toBe(
           BigInt(want.uncertainty_nanoseconds),
+        );
+        // A key the case omits must be absent from the wire (the legacy encoding).
+        expect(signal.predecessorEpoch, vector.id).toBe(
+          want.predecessor_epoch === undefined
+            ? undefined
+            : BigInt(want.predecessor_epoch),
+        );
+        expect(signal.attempted, vector.id).toBe(
+          want.attempted === undefined ? undefined : BigInt(want.attempted),
+        );
+        expect(signal.superseded, vector.id).toBe(want.superseded);
+        expect(
+          signal.sealedAt === undefined
+            ? undefined
+            : int128ToBigint(signal.sealedAt.nanoseconds),
+          vector.id,
+        ).toBe(
+          want.sealed_at_ns === undefined
+            ? undefined
+            : BigInt(want.sealed_at_ns),
         );
         expect(signal.activity, vector.id).toBe(activities[want.activity]);
         continue;

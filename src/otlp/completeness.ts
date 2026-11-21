@@ -31,6 +31,11 @@ export interface CompletenessSignalFields {
   activity: SourceActivity;
   reportedAtNanos: bigint;
   activitySinceNanos: bigint;
+  /** Epoch-chain fields 8-11 (ADR-0024 amendment). Absent leaves the field unset: a legacy row. */
+  predecessorEpoch?: bigint | undefined;
+  sealedAtNanos?: bigint | undefined;
+  superseded?: boolean | undefined;
+  attempted?: bigint | undefined;
 }
 
 /**
@@ -52,6 +57,13 @@ export function buildCompletenessSignal(
         ? SourceActivityState.INTENTIONALLY_IDLE
         : SourceActivityState.ACTIVE,
     activitySince: unixTime(fields.activitySinceNanos),
+    predecessorEpoch: fields.predecessorEpoch,
+    sealedAt:
+      fields.sealedAtNanos === undefined
+        ? undefined
+        : unixTime(fields.sealedAtNanos),
+    superseded: fields.superseded,
+    attempted: fields.attempted,
   });
 }
 
@@ -66,7 +78,8 @@ function unixTime(nanoseconds: bigint): OccurrenceTime {
 /** What a heartbeat declares from. A `SequenceAllocator` is one. */
 export interface DeclarationSource {
   declaration(): SequenceDeclaration;
-  declare(): SequenceDeclaration;
+  /** `sealedAtNanos` is the report instant of the row this declaration feeds (C2). */
+  declare(sealedAtNanos?: bigint): SequenceDeclaration;
 }
 
 /** One signal a report sent, and whether Sentinel accepted it. */
@@ -196,6 +209,7 @@ export function createCompletenessHeartbeat(
 
   async function send(
     declared: EpochDeclaration,
+    superseded: boolean,
     ack: bigint,
     moment: {
       reportedAt: bigint;
@@ -211,6 +225,11 @@ export function createCompletenessHeartbeat(
       activity: moment.activity,
       reportedAtNanos: moment.reportedAt,
       activitySinceNanos: moment.activitySince,
+      predecessorEpoch: declared.predecessorEpoch,
+      sealedAtNanos: declared.sealedAt,
+      // Only a re-declaration of an epoch already rolled past; never `false`.
+      superseded: superseded ? true : undefined,
+      attempted: declared.attempted,
     });
     let accepted: boolean;
     let status = 0;
@@ -253,10 +272,11 @@ export function createCompletenessHeartbeat(
     if (stopped) {
       return [];
     }
-    const declared = options.source.declare();
     const ack = acknowledged();
     const reportedAt = now();
     lastReportedAt = reportedAt;
+    // The report instant is the sealing instant (C2, C7): same clock, same step.
+    const declared = options.source.declare(reportedAt);
     if (
       activity === "idle" &&
       (idleMark === undefined ||
@@ -276,7 +296,7 @@ export function createCompletenessHeartbeat(
       !sameAccepted(lastAccepted, previous, ack) &&
       ack >= (ackFloor.get(previous.epoch) ?? 0n)
     ) {
-      reports.push(await send(previous, ack, moment));
+      reports.push(await send(previous, true, ack, moment));
     }
     if (ack < (ackFloor.get(declared.epoch) ?? 0n)) {
       onError(
@@ -288,7 +308,7 @@ export function createCompletenessHeartbeat(
       return reports;
     }
     if (!stopped) {
-      reports.push(await send(declared, ack, moment));
+      reports.push(await send(declared, false, ack, moment));
     }
     // Only the current epoch and its predecessor can be sent again.
     for (const epoch of [...ackFloor.keys()]) {

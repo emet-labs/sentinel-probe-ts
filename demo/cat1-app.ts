@@ -150,6 +150,7 @@ function reserve(
     if (source.reserved !== undefined) {
       throw new Error(`${service} already holds a reserved slot`);
     }
+    source.allocator.noteAttempt();
     const slot = source.allocator.allocate();
     source.reserved = slot;
     reserved.push({

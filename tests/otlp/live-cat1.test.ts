@@ -6,15 +6,15 @@ import { describe, expect, it } from "vitest";
 import { buildCompletenessSignal } from "../../src/otlp/completeness";
 import { createCompletenessExporter } from "../../src/otlp/completeness-exporter";
 import { evaluationSettled } from "../../demo/evaluation-queue";
+import { generatedTreeBunArgs } from "../../demo/generated-resolver";
+import { resolvePeripheryBin } from "../../demo/periphery-bin";
 
 const enabled = process.env.SENTINEL_CAT1_LIVE === "1";
-const peripheryBin = fileURLToPath(
-  new URL("../../../../target/debug/sentinel-periphery", import.meta.url),
-);
 const appPath = fileURLToPath(
   new URL("../../demo/cat1-app.ts", import.meta.url),
 );
 const repoRoot = fileURLToPath(new URL("../../../..", import.meta.url));
+const peripheryBin = resolvePeripheryBin(process.env, repoRoot);
 const SPECIFICATION_ID = "live.cat1.ship-requires-prior-charge";
 const PUBLICATION_OBSERVED_AT =
   '{"decision":"promote","note":"Promote the live detect-only CAT-1","observed_at":{"sentinel_clock_id":"sentinel","nanoseconds":1700000000000000000}}';
@@ -279,7 +279,7 @@ interface AppProc {
 }
 
 async function startApp(): Promise<AppProc> {
-  const proc = spawn("bun", [appPath], {
+  const proc = spawn("bun", generatedTreeBunArgs(appPath), {
     stdio: ["pipe", "pipe", "pipe"],
   });
   const lines = new LineQueue();

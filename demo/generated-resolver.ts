@@ -37,6 +37,20 @@ export function rewriteProtobufSpecifiers(
   );
 }
 
+/** `bun` argv that runs `script` with this preload and never auto-installs (#471, #552). */
+export function generatedTreeBunArgs(
+  script: string,
+  ...rest: string[]
+): string[] {
+  return [
+    "--no-install",
+    "--preload",
+    fileURLToPath(import.meta.url),
+    script,
+    ...rest,
+  ];
+}
+
 /** Whether a loaded path is in the generated tree this preload rewrites. */
 export function isGeneratedFile(path: string): boolean {
   return GENERATED_FILE.test(path);

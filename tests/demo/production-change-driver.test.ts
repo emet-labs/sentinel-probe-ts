@@ -1,4 +1,13 @@
 import { ChildProcess } from "node:child_process";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { PassThrough } from "node:stream";
@@ -55,6 +64,7 @@ import {
   runWrongTargetBeat,
   splitListen,
   startFanout,
+  startPeriphery,
   type BootstrapSession,
   type RoleProc,
   type UnitSession,
@@ -101,6 +111,45 @@ describe("resolvePeripheryBin", () => {
     expect(resolvePeripheryBin({ CARGO_TARGET_DIR: "" }, ROOT)).toBe(
       "/repo/target/debug/sentinel-periphery",
     );
+  });
+});
+
+describe("startPeriphery PID record (#554)", () => {
+  it("names the spawned binary's path, so a renamed SENTINEL_PERIPHERY_BIN is reaped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sntl-554-"));
+    try {
+      // A stand-in periphery under another file name that exits at once:
+      // startPeriphery records its PID before waiting for /readyz.
+      const bin = join(dir, "periphery-main-build");
+      writeFileSync(bin, "#!/bin/sh\nexit 3\n");
+      chmodSync(bin, 0o755);
+      const pidFile = join(dir, "pids");
+      writeFileSync(pidFile, "");
+      await expect(
+        startPeriphery(
+          {
+            repoRoot: ROOT,
+            peripheryBin: bin,
+            dashboardDir: "/repo/dashboard/dist",
+            store: "memory",
+            clock: { kind: "wall", now: () => 0n },
+            pidFile,
+          },
+          "http://127.0.0.1:1/v1/logs",
+          [],
+        ),
+      ).rejects.toThrow(DriverError);
+      // The launcher's reap() kills a PID only while `ps -o command=` contains
+      // this name. The old literal, "sentinel-periphery", is not a substring
+      // of ".../periphery-main-build", so that periphery was left running.
+      const [pid, ...name] = readFileSync(pidFile, "utf8")
+        .replace(/\n$/, "")
+        .split(" ");
+      expect(pid).toMatch(/^[1-9][0-9]*$/);
+      expect(name.join(" ")).toBe(bin);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

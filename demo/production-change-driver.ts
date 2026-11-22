@@ -657,7 +657,12 @@ export async function startPeriphery(
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (proc.pid !== undefined) {
-    recordPid(cfg.pidFile, proc.pid, "sentinel-periphery");
+    // The launcher reaps a recorded PID only when its `ps -o command=` line
+    // contains the recorded name, so the name is the path actually spawned:
+    // a renamed SENTINEL_PERIPHERY_BIN is reaped too (#554). The whole
+    // absolute path (resolvePeripheryBin), not its file name: a short file
+    // name would let a reused PID's unrelated command line match.
+    recordPid(cfg.pidFile, proc.pid, cfg.peripheryBin);
   }
   proc.stdout?.setEncoding("utf8");
   proc.stderr?.setEncoding("utf8");

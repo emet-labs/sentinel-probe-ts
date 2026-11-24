@@ -1,4 +1,3 @@
-import { createSentinelTransport } from "../../src/client/transport";
 import { describe, it, expect } from "vitest";
 import { create } from "@bufbuild/protobuf";
 import {
@@ -89,25 +88,19 @@ describe("filter-store reference-swap semantics (S2)", () => {
 
 describe("ProbeClient", () => {
   it("currentFilter returns undefined before first refresh", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     expect(client.currentFilter()).toBeUndefined();
     expect(client.acknowledgedEpoch()).toBeUndefined();
   });
 
   it("setFilter swaps filter and acknowledgedEpoch stamps", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     const f = makeFilter(42n);
     expect(client.setFilter(f)).toBe(true);
     expect(client.currentFilter()).toBe(f);
@@ -115,38 +108,29 @@ describe("ProbeClient", () => {
   });
 
   it("setFilter with same epoch returns false (no-op)", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     client.setFilter(makeFilter(42n));
     expect(client.setFilter(makeFilter(42n))).toBe(false);
   });
 
   it("refreshOnEpoch guards against no-op when epoch unchanged", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     client.setFilter(makeFilter(42n));
     expect(client.refreshOnEpoch(42n)).toBe(false);
     expect(client.refreshOnEpoch(43n)).toBe(true);
   });
 
   it("buildDecideRequest carries source_handle, filter_epoch, producer_event", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     client.setFilter(makeFilter(7n));
     const event = makeEvent("evt-1", "approval.granted");
     const req = client.buildDecideRequest(event, "req-1", "idem-1", 5000n);
@@ -159,13 +143,10 @@ describe("ProbeClient", () => {
   });
 
   it("buildDecideRequest omits remainingTransportBudgetNanoseconds when undefined", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     client.setFilter(makeFilter(7n));
     const event = makeEvent("evt-1", "approval.granted");
     const req = client.buildDecideRequest(event, "req-1", "idem-1", undefined);
@@ -173,13 +154,10 @@ describe("ProbeClient", () => {
   });
 
   it("buildDecideRequest omits filterEpoch when no filter held", () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     const event = makeEvent("evt-1", "approval.granted");
     const req = client.buildDecideRequest(event, "req-1", "idem-1", 1000n);
     expect(req.filterEpoch).toBeUndefined();
@@ -187,26 +165,20 @@ describe("ProbeClient", () => {
 
   it("initialFilter seeds the store", () => {
     const f = makeFilter(99n);
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-        initialFilter: f,
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+      initialFilter: f,
+    });
     expect(client.currentFilter()).toBe(f);
     expect(client.acknowledgedEpoch()).toBe(99n);
   });
 
   it("decideFunc returns the installed DecideResponse", async () => {
-    const client = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: "http://sentinel.local:7070",
-      },
-      createSentinelTransport({ baseUrl: "http://sentinel.local:7070" }),
-    );
+    const client = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: "http://sentinel.local:7070",
+    });
     const request = create(DecideRequestSchema, { requestId: "req-1" });
     await expect(client.decideFunc()(request)).rejects.toThrow(
       "DecideResponse receiver is not configured",
@@ -221,5 +193,28 @@ describe("ProbeClient", () => {
     const got = await client.decideFunc()(request);
     expect(got).toBe(response);
     expect(got.action).toBe(DecisionAction.DENY);
+  });
+
+  it("is detect-only without a decision source: holds Filters, decideFunc rejects", async () => {
+    const client = new ProbeClient({ sourceHandle: "gateway.tool-calls" });
+    expect(client.setFilter(makeFilter(3n))).toBe(true);
+    expect(client.acknowledgedEpoch()).toBe(3n);
+    const request = create(DecideRequestSchema, { requestId: "req-1" });
+    await expect(client.decideFunc()(request)).rejects.toThrow(
+      "DecideResponse receiver is not configured",
+    );
+  });
+
+  it("reads the decision source passed to the constructor", async () => {
+    const response = create(DecideResponseSchema, {
+      requestId: "req-1",
+      action: DecisionAction.PERMIT,
+    });
+    const client = new ProbeClient(
+      { sourceHandle: "gateway.tool-calls" },
+      { decide: async () => response },
+    );
+    const request = create(DecideRequestSchema, { requestId: "req-1" });
+    await expect(client.decideFunc()(request)).resolves.toBe(response);
   });
 });

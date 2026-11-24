@@ -1,4 +1,3 @@
-import type { Transport } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import type {
   EventFilter,
@@ -16,7 +15,8 @@ export interface DecisionSource {
 
 export interface ProbeClientConfig {
   sourceHandle: string; // the Probe's source_handle, used in DecideRequest.source_handle
-  sentinelBaseUrl: string; // Sentinel decision endpoint base URL
+  // The OTLP base URL the host passes to its exporter. ProbeClient never dials it.
+  sentinelBaseUrl?: string;
   initialFilter?: EventFilter; // optional seed (e.g. from local cache) before first refresh
 }
 
@@ -25,13 +25,16 @@ export class ProbeClient {
   private readonly config: ProbeClientConfig;
   private decisions: DecisionSource | undefined;
 
-  constructor(config: ProbeClientConfig, transport: Transport) {
+  /**
+   * `decisions` is the OTLP log receiver the gate reads (or any `DecisionSource`
+   * in tests). Without one the client is detect-only: it holds Filters, and
+   * `decideFunc` rejects, so the gate applies its fail mode and never permits.
+   */
+  constructor(config: ProbeClientConfig, decisions?: DecisionSource) {
     this.config = config;
     this.store = createFilterStore(config.initialFilter);
-    this.transport = transport;
+    this.decisions = decisions;
   }
-
-  private readonly transport: Transport;
 
   /** Current EventFilter for this source (may be undefined before first refresh). Stable reference. */
   currentFilter(): EventFilter | undefined {
@@ -88,7 +91,7 @@ export class ProbeClient {
   /**
    * Gate dependency. Returns the DecideResponse the installed receiver decoded
    * for `request.requestId`. Does not call SentinelDecisionService/Decide.
-   * `transport.ts` stays available and is not used here.
+   * With no receiver installed it rejects, and the gate applies its fail mode.
    */
   decideFunc(): (request: DecideRequest) => Promise<DecideResponse> {
     return (request) => {
@@ -100,13 +103,5 @@ export class ProbeClient {
       }
       return source.decide(request);
     };
-  }
-
-  /**
-   * Connect transport. The enforcement gate does not call it. Decisions
-   * arrive on the OTLP log receiver installed with `setDecisions`.
-   */
-  getTransport(): Transport {
-    return this.transport;
   }
 }

@@ -11,8 +11,8 @@ import {
 } from "../../src/generated";
 
 /**
- * A DecideResponse the gate unit tests supply directly. There is no Connect
- * server and no socket: the gate's `decide` dependency resolves to this
+ * A DecideResponse the gate unit tests supply directly. There is no Decide
+ * RPC server and no socket: the gate's `decide` dependency resolves to this
  * message, or rejects with the supplied error.
  */
 export interface SuppliedDecision {

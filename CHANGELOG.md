@@ -1,0 +1,17 @@
+# Changelog
+
+## Unreleased
+
+### Breaking
+
+- The Connect transport is removed (#462). Sentinel serves no `SentinelDecisionService.Decide`
+  RPC; the enforcement gate reads each DecideResponse from the OTLP log receiver (ADR-0040).
+  - `createSentinelTransport` and `TransportOptions` are no longer exported, and
+    `ProbeClient.getTransport()` is gone.
+  - `new ProbeClient(config, transport)` becomes `new ProbeClient(config, decisions?)`, where
+    `decisions` is a `DecisionSource` such as the `VerdictLogReceiver`. `setDecisions` still
+    installs or replaces it. Without one the client is detect-only: it holds Filters, and
+    `decideFunc()` rejects, so the gate applies its fail mode.
+  - `ProbeClientConfig.sentinelBaseUrl` is optional. It is the OTLP base URL the host passes
+    to its exporter; `ProbeClient` never dials it.
+  - The `@connectrpc/connect` and `@connectrpc/connect-node` dependencies are removed.

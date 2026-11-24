@@ -21,7 +21,6 @@ import {
 } from "../../src/generated";
 import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { ProbeClient } from "../../src/client/probe-client";
-import { createSentinelTransport } from "../../src/client/transport";
 import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
@@ -47,13 +46,10 @@ describe("DecideResponse over OTLP logs", () => {
   it("returns permit, deny, and defer, then the timeout outcome when the budget expires", async () => {
     const receiver = await start();
     const spy = await listenSpy();
-    const probe = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: spy.url,
-      },
-      createSentinelTransport({ baseUrl: spy.url }),
-    );
+    const probe = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: spy.url,
+    });
     probe.setDecisions(receiver);
     const decide = probe.decideFunc();
 
@@ -150,13 +146,10 @@ describe("DecideResponse over OTLP logs", () => {
   it("rejects an unspecified action as a decode error", async () => {
     const receiver = await start();
     const spy = await listenSpy();
-    const probe = new ProbeClient(
-      {
-        sourceHandle: "gateway.tool-calls",
-        sentinelBaseUrl: spy.url,
-      },
-      createSentinelTransport({ baseUrl: spy.url }),
-    );
+    const probe = new ProbeClient({
+      sourceHandle: "gateway.tool-calls",
+      sentinelBaseUrl: spy.url,
+    });
     probe.setDecisions(receiver);
     const requestId = "req-unspecified";
     const posted = await post(

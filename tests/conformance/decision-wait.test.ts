@@ -19,7 +19,6 @@ import {
 } from "../../src/generated";
 import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { ProbeClient } from "../../src/client/probe-client";
-import { createSentinelTransport } from "../../src/client/transport";
 import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
@@ -167,9 +166,8 @@ async function harness(vector: Case): Promise<Harness> {
   }
   const probe = new ProbeClient(
     { sourceHandle: "fixture-source", sentinelBaseUrl: receiver.url },
-    createSentinelTransport({ baseUrl: receiver.url }),
+    receiver,
   );
-  probe.setDecisions(receiver);
   return { receiver, decide: probe.decideFunc(), armed, steps };
 }
 

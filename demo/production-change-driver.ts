@@ -62,30 +62,29 @@ export const OPERATION = "deploy";
 export const PARAMETERS = "image=payments:2";
 
 /**
- * The one clock setting. `pinned` fixes Sentinel's Observation Time, the
- * review instant and the roles' producer time (the harness). `wall` leaves
- * Observation Time to periphery's edge clock, reviews at the wall-clock
- * instant, and leaves producer time to each role's wall clock (the demo).
+ * The one clock setting. `pinned` fixes Sentinel's Observation Time and the
+ * roles' producer time (the harness). `wall` leaves Observation Time to
+ * periphery's edge clock and producer time to each role's wall clock (the
+ * demo). Either way Sentinel assigns the review instant, from its own clock
+ * (ADR-0024, #457): the driver never sends one.
  */
 export type Clock =
   | {
       kind: "pinned";
       observationNanos: bigint;
-      reviewNanos: bigint;
       producerNanos: bigint;
     }
-  | { kind: "wall"; now?: () => bigint };
+  | { kind: "wall" };
 
 /**
- * The harness's pinned clock: Observation Time one second after the review
- * and producer instant (2023-11-14). `SENTINEL_DEMO_CLOCK=pinned` runs the
- * presenter CLI on exactly these values (#491), so its Sequence Epochs,
- * Verdicts and revisions are deterministic.
+ * The harness's pinned clock: Observation Time, which is also the review
+ * instant, one second after the producer instant (2023-11-14).
+ * `SENTINEL_DEMO_CLOCK=pinned` runs the presenter CLI on exactly these values
+ * (#491), so its Sequence Epochs, Verdicts and revisions are deterministic.
  */
 export const HARNESS_PINNED_CLOCK = {
   kind: "pinned",
   observationNanos: 1_700_000_001_000_000_000n,
-  reviewNanos: 1_700_000_000_000_000_000n,
   producerNanos: 1_700_000_000_000_000_000n,
 } as const satisfies Clock;
 
@@ -279,20 +278,12 @@ export function roleArgs(role: Role, resume = false): string[] {
   ];
 }
 
-/** The review body. The BigInt digits are spliced in, never rounded. */
-export function reviewBody(observedAtNanos: bigint): string {
-  return `{"decision":"promote","note":"Promote the production-change CAT-1 in Shadow","observed_at":{"sentinel_clock_id":"sentinel","nanoseconds":${observedAtNanos.toString()}}}`;
-}
-
-function reviewNanos(clock: Clock): bigint {
-  if (clock.kind === "pinned") {
-    return clock.reviewNanos;
-  }
-  return (clock.now ?? wallNanos)();
-}
-
-function wallNanos(): bigint {
-  return BigInt(Date.now()) * 1_000_000n;
+/**
+ * The review body. It carries no instant: Sentinel assigns the review's
+ * Observation Time and refuses a body that names one (ADR-0024, #457).
+ */
+export function reviewBody(): string {
+  return '{"decision":"promote","note":"Promote the production-change CAT-1 in Shadow"}';
 }
 
 export function loadContract(repoRoot: string): Contract {
@@ -1128,7 +1119,7 @@ export async function bootstrap(
   );
   const review = await postRaw(
     `${s.base}/v1/candidates/${contract.specification_id}/v1/review`,
-    reviewBody(reviewNanos(s.cfg.clock)),
+    reviewBody(),
   );
   const revocationId = contract.revocation.specification_id;
   const revocationVersion = contract.revocation.specification_version;
@@ -1141,7 +1132,7 @@ export async function bootstrap(
   );
   const revocationReview = await postRaw(
     `${s.base}/v1/candidates/${revocationId}/${revocationVersion}/review`,
-    reviewBody(reviewNanos(s.cfg.clock)),
+    reviewBody(),
   );
   const warming = (await getJson(`${s.base}/v1/filters/current`)).body;
   const epoch = String(record(warming.filter).epoch);

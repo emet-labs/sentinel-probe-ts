@@ -18,6 +18,7 @@ import {
   spanToEvent,
   type SpanContext,
 } from "./span-to-event";
+import { bearerHeaders } from "../otlp/bearer";
 
 export interface EmissionOptions {
   tracerName: string;
@@ -87,6 +88,12 @@ export interface ProbeOtlpExport {
   sentinelBaseUrl: string;
   /** Value of `x-sentinel-source-handle` on `POST /v1/traces`. */
   sourceHandle: string;
+  /**
+   * Client token sent as `Authorization: Bearer` when Sentinel requires API
+   * authentication (`SENTINEL_API_TOKENS_FILE`, #457). Omit for a loopback
+   * Sentinel without a token file. A blank token is refused at construction.
+   */
+  bearerToken?: string;
 }
 
 export interface ProbeTracer {
@@ -174,9 +181,15 @@ class ProbeOtlpSpanProcessor implements SpanProcessor {
         "x-sentinel-source-handle must not be blank",
       );
     }
+    let bearer: Record<string, string>;
+    try {
+      bearer = bearerHeaders(otlp.bearerToken);
+    } catch (error) {
+      throw new ProbeSpanExportError(asError(error).message);
+    }
     this.queue = new SpanExportQueue(
       tracesUrl(otlp.sentinelBaseUrl),
-      { [SOURCE_HANDLE_HEADER]: sourceHandle },
+      { ...bearer, [SOURCE_HANDLE_HEADER]: sourceHandle },
       sequence,
       (error) => this.report(error),
       options.export,

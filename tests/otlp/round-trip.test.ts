@@ -292,7 +292,7 @@ async function bootstrap(base: string): Promise<bigint> {
   const response = await fetch(`${base}/v1/filters/bootstrap-cat1`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: '{"observed_at":{"sentinel_clock_id":"sentinel","nanoseconds":1700000000000000000}}',
+    body: "{}",
   });
   const text = await response.text();
   expect(response.status, text).toBe(200);

@@ -162,7 +162,7 @@ describe("peripheryEnv", () => {
   it("removes an inherited SENTINEL_OBSERVATION_NANOS on the wall clock", () => {
     const env = peripheryEnv(
       { SENTINEL_OBSERVATION_NANOS: "1", PGHOST: "/tmp/pg" },
-      { ...cfg, clock: { kind: "wall", now: () => 0n } },
+      { ...cfg, clock: { kind: "wall" } },
       "http://127.0.0.1:1/v1/logs",
       "127.0.0.1:8080",
     );
@@ -182,7 +182,6 @@ describe("peripheryEnv", () => {
         clock: {
           kind: "pinned",
           observationNanos: 1_700_000_001_000_000_000n,
-          reviewNanos: 1_700_000_000_000_000_000n,
           producerNanos: 1_700_000_000_000_000_000n,
         },
       },
@@ -300,13 +299,11 @@ describe("role processes", () => {
 });
 
 describe("reviewBody", () => {
-  it("splices the exact BigInt digits on the sentinel clock", () => {
-    const body = reviewBody(1_731_500_000_123_456_789n);
-    expect(body).toContain('"nanoseconds":1731500000123456789}');
-    expect(body).toContain('"sentinel_clock_id":"sentinel"');
-    expect(reviewBody(1_700_000_000_000_000_000n)).toBe(
-      '{"decision":"promote","note":"Promote the production-change CAT-1 in Shadow","observed_at":{"sentinel_clock_id":"sentinel","nanoseconds":1700000000000000000}}',
+  it("carries no instant: Sentinel assigns the review's Observation Time (#457)", () => {
+    expect(reviewBody()).toBe(
+      '{"decision":"promote","note":"Promote the production-change CAT-1 in Shadow"}',
     );
+    expect(reviewBody()).not.toContain("observed_at");
   });
 });
 
@@ -872,7 +869,7 @@ function fakeSession(
     cfg: {
       repoRoot: REPO_ROOT,
       verdictWait: { attempts: 2, intervalMs: 1 },
-      clock: { kind: "wall", now: () => 1n },
+      clock: { kind: "wall" },
     },
     roles: {
       approval: fakeRole("approval", state),
@@ -1495,7 +1492,6 @@ describe("roleEnv", () => {
         clock: {
           kind: "pinned",
           observationNanos: 1n,
-          reviewNanos: 1n,
           producerNanos: 1_700_000_000_000_000_000n,
         },
       },
@@ -1533,7 +1529,6 @@ describe("roleEnv", () => {
       clock: {
         kind: "pinned",
         observationNanos: 1n,
-        reviewNanos: 1n,
         producerNanos: 1n,
       },
       timing: true,

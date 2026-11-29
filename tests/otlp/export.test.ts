@@ -31,6 +31,52 @@ describe("OTLP trace export", () => {
     await Promise.all(servers.splice(0).map((server) => close(server)));
   });
 
+  it("sends Authorization: Bearer when a bearerToken is configured (#457)", async () => {
+    const captured: Captured[] = [];
+    const server = await listen(captured);
+    servers.push(server);
+    const probe = createProbeTracer({
+      tracerName: "sagashop-payment",
+      otlp: {
+        sentinelBaseUrl: baseUrl(server),
+        sourceHandle: "sagashop-payment",
+        bearerToken: "probe-token",
+      },
+    });
+    try {
+      const span = probe.tracer.startSpan("sagashop.payment.charge.completed", {
+        attributes: {
+          ...probeSpanAttributes(fields),
+          "sagashop.payment.status": "success",
+          "sagashop.order.id": "order-1001",
+        },
+      });
+      span.end();
+      await probe.flush();
+      expect(probe.exportRefusals()).toEqual([]);
+    } finally {
+      await probe.shutdown();
+    }
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.headers.authorization).toBe("Bearer probe-token");
+    expect(captured[0]?.headers["x-sentinel-source-handle"]).toBe(
+      "sagashop-payment",
+    );
+  });
+
+  it("refuses a blank bearerToken at construction", () => {
+    expect(() =>
+      createProbeTracer({
+        tracerName: "sagashop-payment",
+        otlp: {
+          sentinelBaseUrl: "http://127.0.0.1:9",
+          sourceHandle: "sagashop-payment",
+          bearerToken: " ",
+        },
+      }),
+    ).toThrow("bearerToken must not be blank");
+  });
+
   it("posts protobuf to /v1/traces with x-sentinel-source-handle", async () => {
     const captured: Captured[] = [];
     const server = await listen(captured);
@@ -60,6 +106,7 @@ describe("OTLP trace export", () => {
     expect(captured).toHaveLength(1);
     const request = captured[0];
     expect(request?.url).toBe("/v1/traces");
+    expect(request?.headers.authorization).toBeUndefined();
     expect(request?.headers["x-sentinel-source-handle"]).toBe(
       "sagashop-payment",
     );

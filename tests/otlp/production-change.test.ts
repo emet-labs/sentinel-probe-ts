@@ -121,7 +121,6 @@ describe.skipIf(!enabled)(
         clock: {
           kind: "pinned",
           observationNanos: 1_700_000_001_000_000_000n,
-          reviewNanos: 1_700_000_000_000_000_000n,
           // The roles' producer time; heartbeats are off on the pinned clock.
           producerNanos: 1_700_000_000_000_000_000n,
         },
@@ -707,7 +706,6 @@ describe.skipIf(!enabled)(
         clock: {
           kind: "pinned",
           observationNanos: 1_700_000_001_000_000_000n,
-          reviewNanos: 1_700_000_000_000_000_000n,
           producerNanos: 1_700_000_000_000_000_000n,
         },
         timing: true,

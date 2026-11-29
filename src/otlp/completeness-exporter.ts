@@ -1,6 +1,7 @@
 import { toBinary } from "@bufbuild/protobuf";
 import type { ProducerCompletenessSignal } from "../generated";
 import { ProducerCompletenessSignalSchema } from "../generated";
+import { bearerHeaders } from "./bearer";
 import { COMPLETENESS_PAYLOAD_TYPE, encodeProbeLogExport } from "./log-codec";
 
 const SOURCE_HANDLE_HEADER = "x-sentinel-source-handle";
@@ -10,6 +11,12 @@ export interface CompletenessExporterOptions {
   sentinelBaseUrl: string;
   /** Value of `x-sentinel-source-handle` on `POST /v1/logs`. */
   sourceHandle: string;
+  /**
+   * Client token sent as `Authorization: Bearer` when Sentinel requires API
+   * authentication (`SENTINEL_API_TOKENS_FILE`, #457). Omit for a loopback
+   * Sentinel without a token file. A blank token is refused at construction.
+   */
+  bearerToken?: string;
   /** Injected for tests. Defaults to the global `fetch`. */
   fetch?: typeof fetch;
 }
@@ -41,6 +48,7 @@ export function createCompletenessExporter(
   if (sourceHandle === "") {
     throw new TypeError("x-sentinel-source-handle must not be blank");
   }
+  const bearer = bearerHeaders(options.bearerToken);
   const url = logsUrl(options.sentinelBaseUrl);
   const send = options.fetch ?? fetch;
   return {
@@ -54,6 +62,7 @@ export function createCompletenessExporter(
         const response = await send(url, {
           method: "POST",
           headers: {
+            ...bearer,
             "content-type": "application/x-protobuf",
             [SOURCE_HANDLE_HEADER]: sourceHandle,
           },

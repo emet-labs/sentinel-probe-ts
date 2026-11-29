@@ -377,6 +377,56 @@ describe("createCompletenessExporter", () => {
   });
 });
 
+describe("createCompletenessExporter bearerToken (#457)", () => {
+  function capture() {
+    const requests: RequestInit[] = [];
+    const fetch = (_url: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(init ?? {});
+      return Promise.resolve(new Response(null, { status: 200 }));
+    };
+    return { requests, fetch };
+  }
+
+  it("sends Authorization: Bearer only when a token is configured", async () => {
+    const signal = fromBinary(
+      ProducerCompletenessSignalSchema,
+      new Uint8Array(),
+    );
+    const without = capture();
+    await createCompletenessExporter({
+      sentinelBaseUrl: "http://127.0.0.1:9",
+      sourceHandle: "sagashop-order",
+      fetch: without.fetch,
+    }).export(signal);
+    expect(
+      new Headers(without.requests[0]!.headers).get("authorization"),
+    ).toBeNull();
+
+    const withToken = capture();
+    await createCompletenessExporter({
+      sentinelBaseUrl: "http://127.0.0.1:9",
+      sourceHandle: "sagashop-order",
+      bearerToken: " probe-token ",
+      fetch: withToken.fetch,
+    }).export(signal);
+    const headers = new Headers(withToken.requests[0]!.headers);
+    expect(headers.get("authorization")).toBe("Bearer probe-token");
+    expect(headers.get("x-sentinel-source-handle")).toBe("sagashop-order");
+  });
+
+  it("refuses a blank or malformed token at construction", () => {
+    for (const bearerToken of ["", "  ", "two words", "a=b"]) {
+      expect(() =>
+        createCompletenessExporter({
+          sentinelBaseUrl: "http://127.0.0.1:9",
+          sourceHandle: "sagashop-order",
+          bearerToken,
+        }),
+      ).toThrow(TypeError);
+    }
+  });
+});
+
 describe("rejectedSpans", () => {
   it("skips unknown fields and lets the last partial_success win", () => {
     // field 9 varint, partial_success{rejected 3}, partial_success{rejected 1, message}

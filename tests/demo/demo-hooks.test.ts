@@ -64,7 +64,6 @@ describe("demoHooksFromEnv", () => {
     expect(HARNESS_PINNED_CLOCK).toEqual({
       kind: "pinned",
       observationNanos: 1_700_000_001_000_000_000n,
-      reviewNanos: 1_700_000_000_000_000_000n,
       producerNanos: 1_700_000_000_000_000_000n,
     });
   });

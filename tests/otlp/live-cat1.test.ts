@@ -16,8 +16,8 @@ const appPath = fileURLToPath(
 const repoRoot = fileURLToPath(new URL("../../../..", import.meta.url));
 const peripheryBin = resolvePeripheryBin(process.env, repoRoot);
 const SPECIFICATION_ID = "live.cat1.ship-requires-prior-charge";
-const PUBLICATION_OBSERVED_AT =
-  '{"decision":"promote","note":"Promote the live detect-only CAT-1","observed_at":{"sentinel_clock_id":"sentinel","nanoseconds":1700000000000000000}}';
+const REVIEW_BODY =
+  '{"decision":"promote","note":"Promote the live detect-only CAT-1"}';
 
 describe.skipIf(!enabled)("live detect-only CAT-1", () => {
   it("persists a reviewed Shadow Verdict and shows it on the Verdict surface", async () => {
@@ -69,7 +69,7 @@ describe.skipIf(!enabled)("live detect-only CAT-1", () => {
       expect(proposed.status, proposed.text).toBe(200);
       const promoted = await postRaw(
         `${periphery.base}/v1/candidates/${SPECIFICATION_ID}/v1/review`,
-        PUBLICATION_OBSERVED_AT,
+        REVIEW_BODY,
       );
       expect(promoted.status, promoted.body).toBe(200);
       const warming = await getJson(`${periphery.base}/v1/filters/current`);

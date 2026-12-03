@@ -53,6 +53,43 @@ function capture(): {
 }
 
 describe("createSentinelProbe", () => {
+  it("presents the bearer token on the Event export and the completeness heartbeat (#457)", async () => {
+    const seen: [string, string | undefined][] = [];
+    const server = createServer((request, response) => {
+      request.resume();
+      request.on("end", () => {
+        seen.push([request.url ?? "", request.headers.authorization]);
+        response.writeHead(200, { "content-type": "application/x-protobuf" });
+        response.end();
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (address === null || typeof address === "string")
+      throw new Error("no port");
+    const probe = await createSentinelProbe({
+      sentinelBaseUrl: `http://127.0.0.1:${String(address.port)}`,
+      bearerToken: "probe-secret",
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      heartbeatIntervalMs: 0,
+      export: { maxBatchSize: 1 },
+    });
+    probe.startEvent("thing.requested").span.end();
+    await probe.flush();
+    await probe.heartbeat?.report();
+    await probe.shutdown();
+    expect(new Set(seen.map(([path]) => path))).toEqual(
+      new Set(["/v1/traces", "/v1/logs"]),
+    );
+    expect(seen.map(([, authorization]) => authorization)).toEqual(
+      seen.map(() => "Bearer probe-secret"),
+    );
+  });
+
   it("stamps the contract, allocates sequence and closes complete_through", async () => {
     const sentinel = await fakeSentinel(200);
     const { exporter, signals } = capture();

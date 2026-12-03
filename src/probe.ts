@@ -39,6 +39,14 @@ export interface SentinelProbeOptions {
    * reach `spanProcessors`, but nothing is sent, allocated or declared.
    */
   sentinelBaseUrl?: string;
+  /**
+   * Client credential this Probe presents as `Authorization: Bearer` on the
+   * Event export and the completeness heartbeat, when Sentinel requires API
+   * authentication (`SENTINEL_API_TOKENS_FILE`, #457). A blank or
+   * non-`b64token` value is refused at construction. An injected
+   * `completenessExporter` carries its own credential.
+   */
+  bearerToken?: string;
   /** The `x-sentinel-source-handle` of this source: one handle per service. */
   sourceHandle: string;
   /** `sentinel.schema.version` stamped on every Event. */
@@ -145,6 +153,9 @@ export async function createSentinelProbe(
           otlp: {
             sentinelBaseUrl: baseUrl,
             sourceHandle: options.sourceHandle,
+            ...(options.bearerToken === undefined
+              ? {}
+              : { bearerToken: options.bearerToken }),
           },
         }),
     filterStore,
@@ -174,6 +185,9 @@ export async function createSentinelProbe(
             createCompletenessExporter({
               sentinelBaseUrl: baseUrl,
               sourceHandle: options.sourceHandle,
+              ...(options.bearerToken === undefined
+                ? {}
+                : { bearerToken: options.bearerToken }),
             }),
           filterStore,
           ...(options.clock === undefined ? {} : { clock: options.clock }),

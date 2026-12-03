@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `createSentinelProbe` takes `bearerToken` and presents it on the Event export and the
+  completeness heartbeat. Before this, only the lower-level tracer and exporter took one, so
+  the wired Probe could not reach a Sentinel that requires API authentication.
+
 ### Breaking
 
 - The Connect transport is removed (#462). Sentinel serves no `SentinelDecisionService.Decide`

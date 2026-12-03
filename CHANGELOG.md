@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-03
+
+Pre-MVP milestone 1.
+
 ### Added
 
 - `createSentinelProbe` takes `bearerToken` and presents it on the Event export and the

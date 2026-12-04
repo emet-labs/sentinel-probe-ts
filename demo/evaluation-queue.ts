@@ -7,7 +7,8 @@
  * store. `GET /v1/evaluations/queue` serves the worker's counters. A reader
  * that must see what its own earlier posts formed reads `requested` once,
  * then polls until `completed` reaches it. The route carries counts only:
- * no Verdict id and no Binding value.
+ * no Verdict id and no Binding value. `not_evaluable_specifications` may be
+ * `null` (a store fault: unknown, never zero, #755); these helpers do not read it.
  *
  * `dashboard/e2e/support/evaluation-queue.ts` is a deliberate near-copy for
  * the browser specs, which cannot import across the package boundary. Keep

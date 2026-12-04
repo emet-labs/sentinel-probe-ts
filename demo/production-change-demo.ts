@@ -117,6 +117,7 @@ import {
   runUnannouncedDeathBeat,
   runValidBeat,
   runWrongTargetBeat,
+  getJson,
   inconclusiveReason,
   record,
   SILENT_SOURCE_DETAIL,
@@ -152,6 +153,13 @@ import {
   type MenuSink,
   type ProcessRow,
 } from "./control-server";
+import {
+  captureLineCount,
+  sourceEpochs,
+  writeCaptureManifest,
+  type CaptureBeatInput,
+  type CaptureWatermark,
+} from "./production-change-capture";
 import { evaluationSettled } from "./evaluation-queue";
 import { demoEventSink, type DemoEventSink } from "./demo-events";
 import {
@@ -629,6 +637,8 @@ export interface Options {
   /** Beat 4 is an unannounced source death (#455). */
   unannounced: boolean;
   mode: DemoMode;
+  /** Empty directory for `capture.jsonl` and `manifest.json` (#473). */
+  captureDir?: string;
 }
 
 const EXCLUSIVE = "--free, --shuffle and --unattended are mutually exclusive";
@@ -676,6 +686,13 @@ export function parseOptions(argv: string[]): Options | "help" {
       }
       options.store = value;
       index += 1;
+    } else if (arg === "--capture") {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("-")) {
+        throw new DriverError("--capture needs a directory");
+      }
+      options.captureDir = value;
+      index += 1;
     } else if (arg === "-h" || arg === "--help") {
       return "help";
     } else {
@@ -695,6 +712,14 @@ export function parseOptions(argv: string[]): Options | "help" {
   }
   if (seedGiven && !shuffle) {
     throw new DriverError("--seed needs --shuffle");
+  }
+  if (options.captureDir !== undefined && !options.unattended) {
+    throw new DriverError("--capture needs --unattended");
+  }
+  if (options.captureDir !== undefined && options.unannounced) {
+    throw new DriverError(
+      "--capture records the declared stop-approval beat, not --unannounced",
+    );
   }
   if (free) {
     options.mode = { kind: "free", withUnannounced };
@@ -906,6 +931,75 @@ const shutdown = createShutdown(
   say,
 );
 
+interface CaptureMark {
+  lines: number;
+  epochs: Record<string, string>;
+}
+
+async function markCapture(
+  dir: string | undefined,
+  base: string,
+): Promise<CaptureMark | undefined> {
+  if (dir === undefined) {
+    return undefined;
+  }
+  const lines = captureLineCount(
+    readFileSync(join(dir, "capture.jsonl"), "utf8"),
+  );
+  const sources = await getJson(`${base}/v1/sources`);
+  return { lines, epochs: sourceEpochs(sources.body) };
+}
+
+function wireHex(detail: Record<string, unknown>): string {
+  const hex = detail.wire_protobuf_hex;
+  if (typeof hex !== "string" || hex.length === 0) {
+    throw new DriverError("verdict detail has no wire_protobuf_hex");
+  }
+  return hex;
+}
+
+function approvalWatermark(beat: BeatResult): CaptureWatermark | null {
+  const declared = Reflect.get(beat, "approvalDeclared");
+  if (typeof declared !== "object" || declared === null) {
+    return null;
+  }
+  const sequenceEpoch = Reflect.get(declared, "sequenceEpoch");
+  const lastEmitted = Reflect.get(declared, "lastEmitted");
+  const completeThrough = Reflect.get(declared, "completeThrough");
+  if (
+    typeof sequenceEpoch !== "string" ||
+    typeof lastEmitted !== "string" ||
+    typeof completeThrough !== "string"
+  ) {
+    return null;
+  }
+  return {
+    sequence_epoch: sequenceEpoch,
+    last_emitted: lastEmitted,
+    complete_through: completeThrough,
+  };
+}
+
+function beatCapture(
+  mark: CaptureMark,
+  workflowId: string,
+  beat: BeatResult,
+  watermark: CaptureWatermark | null,
+): CaptureBeatInput {
+  return {
+    lineCount: mark.lines,
+    workflowId,
+    verdictId: beat.verdict.id,
+    binding: beat.verdict.binding,
+    outcome: beat.verdict.outcome,
+    authority: beat.verdict.authority,
+    reason: inconclusiveReason(beat.detail) ?? null,
+    wireProtobufHex: wireHex(beat.detail),
+    sourceEpochs: mark.epochs,
+    approvalWatermark: watermark,
+  };
+}
+
 async function run(
   options: Options,
   failures: string[],
@@ -1009,6 +1103,7 @@ async function run(
     pidFile: process.env.SENTINEL_DEMO_PID_FILE,
     heartbeatMs,
     timing: timing !== undefined,
+    captureDir: options.captureDir,
   });
   session = s;
   const recorder = timingRun?.recorder;
@@ -1032,6 +1127,7 @@ async function run(
 
   const report = await bootstrap(s, contractText);
   requireBootstrap(report, contract);
+  const bootstrapMark = await markCapture(options.captureDir, s.base);
   const epoch = report.epoch;
   say(
     `Specification ${contract.specification_id} and its revocation companion ${contract.revocation.specification_id} are Promoted, Active, and in Shadow (Filter epoch ${epoch}). Decide is not served.`,
@@ -1091,6 +1187,7 @@ async function run(
   );
   await pause("Press Enter to run beat 1", 1);
   const valid = await runValidBeat(s, timingHook);
+  const validMark = await markCapture(options.captureDir, s.base);
   printBeat(valid);
   for (const mismatch of causalEdgeMismatches("beat 1", valid, contract)) {
     expect(mismatch, false);
@@ -1139,6 +1236,7 @@ async function run(
   );
   await pause("Press Enter to run beat 2", 2);
   const wrongTarget = await runWrongTargetBeat(s, timingHook);
+  const wrongMark = await markCapture(options.captureDir, s.base);
   printBeat(wrongTarget);
   for (const mismatch of causalEdgeMismatches(
     "beat 2",
@@ -1302,6 +1400,7 @@ async function run(
     );
     stopBeat = crashBeat;
   }
+  const stopMark = await markCapture(options.captureDir, s.base);
   const stopRevocation =
     floorMs === undefined
       ? await revocationVerdict(s.base, contract, "change-approval-silent")
@@ -1454,8 +1553,56 @@ async function run(
     }
   }
   say();
+  if (
+    options.captureDir !== undefined &&
+    bootstrapMark !== undefined &&
+    validMark !== undefined &&
+    wrongMark !== undefined &&
+    stopMark !== undefined
+  ) {
+    const watermark = approvalWatermark(stopBeat);
+    expect(
+      "capture recorded the approval source's declared Watermark",
+      watermark !== null,
+    );
+    const written = writeCaptureManifest({
+      repoRoot: REPO_ROOT,
+      captureDir: options.captureDir,
+      store: options.store,
+      postgresVersion: options.store === "postgres" ? postgresVersion() : null,
+      clock: hooks.clock.kind,
+      failures,
+      peripheryLog: s.logs.join(""),
+      bootstrapLines: bootstrapMark.lines,
+      valid: beatCapture(validMark, "change-valid", valid, null),
+      wrongTarget: beatCapture(
+        wrongMark,
+        "change-wrong-target",
+        wrongTarget,
+        null,
+      ),
+      stopApproval: beatCapture(
+        stopMark,
+        "change-approval-silent",
+        stopBeat,
+        watermark,
+      ),
+    });
+    say(
+      `Capture: ${written.path} (checks_passed=${String(written.checksPassed)})`,
+    );
+    expect("capture checks_passed", written.checksPassed);
+  }
   say(ADR_0019_DISCLAIMER);
   gate?.close();
+}
+
+function postgresVersion(): string | null {
+  try {
+    return execFileSync("postgres", ["--version"], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
 }
 
 /** Each child process with whether it is still running, for the control room. */
@@ -2080,7 +2227,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (parsed === "help") {
     say(
-      "usage: production-change-demo.ts [--store postgres|memory] [--unattended] [--unannounced] [--free | --shuffle [N] [--seed S]] [--with-unannounced]",
+      "usage: production-change-demo.ts [--store postgres|memory] [--unattended] [--capture <dir>] [--unannounced] [--free | --shuffle [N] [--seed S]] [--with-unannounced]",
     );
     return;
   }

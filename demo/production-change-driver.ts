@@ -128,6 +128,11 @@ export interface DriverConfig {
    * Omitted, the roles persist nothing: the four-beat demo.
    */
   roleStateDir?: string;
+  /**
+   * `SENTINEL_DEMO_CAPTURE_DIR`. Omitted, the variable is deleted so an
+   * inherited value cannot record a run that did not ask to (#473).
+   */
+  captureDir?: string;
 }
 
 /** 0 on the pinned clock; otherwise `SENTINEL_DEMO_HEARTBEAT_MS` (15 s default). */
@@ -196,7 +201,12 @@ export function peripheryEnv(
   base: NodeJS.ProcessEnv,
   cfg: Pick<
     DriverConfig,
-    "store" | "dashboardDir" | "clock" | "pgDatabase" | "liveness"
+    | "store"
+    | "dashboardDir"
+    | "clock"
+    | "pgDatabase"
+    | "liveness"
+    | "captureDir"
   >,
   probeLogUrl: string,
   listen: string,
@@ -222,6 +232,12 @@ export function peripheryEnv(
       env.SENTINEL_LIVENESS_IDLE_MAX_SILENCE_MS = String(cfg.liveness.idleMs);
     }
     env.SENTINEL_LIVENESS_TICK_MS = String(cfg.liveness.tickMs);
+  }
+  // An inherited directory must not record a run that did not ask to.
+  if (cfg.captureDir !== undefined) {
+    env.SENTINEL_DEMO_CAPTURE_DIR = cfg.captureDir;
+  } else {
+    delete env.SENTINEL_DEMO_CAPTURE_DIR;
   }
   return env;
 }

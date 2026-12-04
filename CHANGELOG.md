@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `createSentinelProbe` takes `epochStateFile`. A Probe that shuts down cleanly records the
+  Sequence Epoch Sentinel accepted as sealed, and the next start declares it as its
+  predecessor. Such a restart needs no `rearm-activation`.
+
 ## 0.2.0 - 2026-12-03
 
 Pre-MVP milestone 1.

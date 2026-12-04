@@ -9,6 +9,7 @@ import type {
 import type { SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { createFilterStore, type FilterStore } from "./client/filter-store";
 import type { AsyncExportOptions } from "./emission/async-exporter";
+import { saveSealedEpoch, takeSealedEpoch } from "./emission/epoch-state";
 import { createProbeTracer, type ProbeTracer } from "./emission/otel-bridge";
 import {
   createSequenceAllocator,
@@ -83,6 +84,14 @@ export interface SentinelProbeOptions {
   logger?: (message: string) => void;
   /** The last epoch of the previous run, if the host persisted it. */
   previousEpoch?: bigint;
+  /**
+   * A file this Probe keeps its sealed epoch in across restarts. `shutdown()` writes it
+   * once Sentinel has accepted the close; the next start consumes it and declares the epoch
+   * as its predecessor, so a restart needs no `rearm-activation`. A crash leaves no file.
+   * One file per source and process, on storage that outlives the process. Delete it if
+   * Sentinel's store is reset. `previousEpoch` takes precedence.
+   */
+  epochStateFile?: string;
   clock?: UnixClock;
   /** Heartbeat completeness exporter, injected for tests. */
   completenessExporter?: CompletenessExporter;
@@ -131,11 +140,16 @@ export interface SentinelProbe {
 export async function createSentinelProbe(
   options: SentinelProbeOptions,
 ): Promise<SentinelProbe> {
+  const logger = options.logger ?? ((message: string) => console.warn(message));
+  // Without an export nothing is declared, so there is nothing to carry over.
+  const stateFile =
+    options.sentinelBaseUrl === undefined ? undefined : options.epochStateFile;
+  const carried =
+    stateFile === undefined ? undefined : takeSealedEpoch(stateFile, logger);
+  const previousEpoch = options.previousEpoch ?? carried;
   const sequence = createSequenceAllocator({
     ...(options.clock === undefined ? {} : { clock: options.clock }),
-    ...(options.previousEpoch === undefined
-      ? {}
-      : { previousEpoch: options.previousEpoch }),
+    ...(previousEpoch === undefined ? {} : { previousEpoch }),
   });
   const receiver =
     options.receiver === undefined || options.receiver === false
@@ -243,8 +257,26 @@ export async function createSentinelProbe(
     shutdown(): Promise<void> {
       closing ??= (async () => {
         await tracer.flush().catch(() => undefined);
-        await heartbeat?.shutdown().catch(() => undefined);
+        const closed = await heartbeat?.shutdown().catch(() => undefined);
         await tracer.shutdown().catch(() => undefined);
+        if (stateFile !== undefined && closed !== undefined) {
+          // Read after the tracer stopped: a late Event would have opened a new epoch.
+          const last = sequence.declaration();
+          const sealed =
+            last.sealedAt !== undefined &&
+            last.completeThrough === last.lastEmitted &&
+            last.attempted === last.lastEmitted;
+          const accepted =
+            closed.every((report) => report.accepted) &&
+            closed.some(
+              (report) =>
+                report.sequenceEpoch === last.epoch &&
+                report.completeThrough === last.lastEmitted,
+            );
+          if (sealed && accepted) {
+            saveSealedEpoch(stateFile, last.epoch, logger);
+          }
+        }
         await receiver?.close().catch(() => undefined);
       })();
       return closing;

@@ -1,4 +1,7 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSentinelProbe } from "../src/probe";
 import type { CompletenessExporter } from "../src/otlp/completeness-exporter";
@@ -177,5 +180,57 @@ describe("createSentinelProbe without a Sentinel URL", () => {
     expect(seen).toEqual(["thing.requested"]);
     expect(probe.heartbeat).toBeUndefined();
     await probe.shutdown();
+  });
+});
+
+describe("epochStateFile (EME-490)", () => {
+  async function run(
+    url: string,
+    file: string,
+    accepted: boolean,
+  ): Promise<{ epoch: bigint; predecessor: bigint | undefined }> {
+    const probe = await createSentinelProbe({
+      sentinelBaseUrl: url,
+      sourceHandle: "svc",
+      schemaVersion: "v1",
+      heartbeatIntervalMs: 0,
+      epochStateFile: file,
+      completenessExporter: {
+        export: () =>
+          Promise.resolve({
+            accepted,
+            status: accepted ? 200 : 503,
+            body: "",
+          }),
+      },
+    });
+    probe.startEvent("tool.requested").span.end();
+    await probe.flush();
+    const { epoch, predecessorEpoch } = probe.sequence.declaration();
+    await probe.shutdown();
+    return { epoch, predecessor: predecessorEpoch };
+  }
+
+  it("carries an accepted sealed epoch into the next run, once", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "sentinel-epoch-"));
+    try {
+      const file = join(directory, "epoch");
+      const { url } = await fakeSentinel(200);
+
+      const first = await run(url, file, true);
+      expect(first.predecessor).toBeUndefined();
+      expect(existsSync(file)).toBe(true);
+
+      // Sentinel refuses the next run's close: nothing is left to claim.
+      const second = await run(url, file, false);
+      expect(second.predecessor).toBe(first.epoch);
+      expect(second.epoch > first.epoch).toBe(true);
+      expect(existsSync(file)).toBe(false);
+
+      const third = await run(url, file, true);
+      expect(third.predecessor).toBeUndefined();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

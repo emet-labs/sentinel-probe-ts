@@ -29,7 +29,9 @@ import {
   COMPLETENESS_PAYLOAD_TYPE,
   decodeProbeLogExport,
 } from "../../src/otlp/log-codec";
+import { startVerdictLogReceiver } from "../../src/otlp/log-receiver";
 import { makeSpan } from "../otlp/span-stub";
+import { writeConformanceReport } from "./report";
 import { specSelects } from "../../src/filter/apply-filter";
 import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { bigintToInt128, int128ToBigint } from "../../src/util/int128";
@@ -214,7 +216,7 @@ const otlpEvent = z
   .strict();
 const otlpSuite = z
   .object({
-    format_version: z.literal("1.1.0"),
+    format_version: z.literal("1.6.0"),
     kind: z.literal("otlp_signal"),
     cases: z.array(
       z
@@ -265,12 +267,12 @@ const otlpSuite = z
           decide_response: z
             .object({
               request_id: z.string(),
-              action: z.enum(["permit", "deny", "defer"]),
+              action: z.enum(["permit", "deny", "defer", "unspecified"]),
               specifications: z.array(
                 z
                   .object({
                     id: z.string(),
-                    action: z.enum(["permit", "deny", "defer"]),
+                    action: z.enum(["permit", "deny", "defer", "unspecified"]),
                   })
                   .strict(),
               ),
@@ -295,7 +297,25 @@ const actions = {
   permit: DecisionAction.PERMIT,
   deny: DecisionAction.DENY,
   defer: DecisionAction.DEFER,
+  unspecified: DecisionAction.UNSPECIFIED,
 } as const;
+
+// The TypeScript SDK exports no pure inbound decoder, so a rejected DecideResponse golden is
+// POSTed to a loopback production log receiver, which must refuse it with 400.
+async function receiverStatus(bytes: Uint8Array): Promise<number> {
+  const receiver = await startVerdictLogReceiver();
+  try {
+    const response = await fetch(receiver.url, {
+      method: "POST",
+      headers: { "content-type": "application/x-protobuf" },
+      body: Buffer.from(bytes),
+    });
+    await response.arrayBuffer();
+    return response.status;
+  } finally {
+    await receiver.close();
+  }
+}
 
 function otlpBytes(relative: string): Uint8Array {
   const path = resolve(root, relative);
@@ -348,7 +368,7 @@ describe("shared Probe SDK conformance vectors", () => {
   it("fails closed when the manifest suite registry changes", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.5.0"),
+        format_version: z.literal("1.6.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),
@@ -373,7 +393,7 @@ describe("shared Probe SDK conformance vectors", () => {
   it("rejects the shared malformed corpus by category", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.5.0"),
+        format_version: z.literal("1.6.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),
@@ -394,6 +414,7 @@ describe("shared Probe SDK conformance vectors", () => {
 
   it("runs every SpecMatch case", () => {
     const suite = specSuite.parse(parse("spec-match-v1.json"));
+    const executed: string[] = [];
     uniqueIds(suite.cases);
     for (const vector of suite.cases) {
       const match = vector.specification_filter.event_match;
@@ -418,11 +439,19 @@ describe("shared Probe SDK conformance vectors", () => {
         kind: vector.producer_event.kind,
       });
       expect(specSelects(spec, event), vector.id).toBe(vector.expected);
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "spec_match",
+      "vectors",
+      suite.format_version,
+      executed,
+    );
   });
 
   it("asserts exact Int128 encodings and independent decodings", () => {
     const suite = int128Suite.parse(parse("int128-v1.json"));
+    const executed: string[] = [];
     uniqueIds(suite.cases);
     for (const vector of suite.cases) {
       const value = BigInt(vector.value);
@@ -438,11 +467,14 @@ describe("shared Probe SDK conformance vectors", () => {
         ),
         `${vector.id} decode`,
       ).toBe(value);
+      executed.push(vector.id);
     }
+    writeConformanceReport("int128", "vectors", suite.format_version, executed);
   });
 
   it("runs deterministic enforcement gate scenarios", async () => {
     const suite = gateSuite.parse(parse("enforcement-gate-v1.json"));
+    const executed: string[] = [];
     uniqueIds(suite.cases);
     const action = {
       permit: DecisionAction.PERMIT,
@@ -524,11 +556,19 @@ describe("shared Probe SDK conformance vectors", () => {
       expect(result.kind, vector.id).toBe(vector.expected.kind);
       expect(requests.length, vector.id).toBe(vector.expected.decide_calls);
       expect(readIndex, vector.id).toBe(reads.length);
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "enforcement_gate",
+      "vectors",
+      suite.format_version,
+      executed,
+    );
   });
 
-  it("decodes otlp_signal goldens into Events and return messages", () => {
+  it("decodes otlp_signal goldens into Events and return messages", async () => {
     const suite = otlpSuite.parse(parse("otlp-signal-v1.json"));
+    const executed: string[] = [];
     uniqueIds(suite.cases);
     for (const vector of suite.cases) {
       const bytes = otlpBytes(vector.path);
@@ -537,6 +577,7 @@ describe("shared Probe SDK conformance vectors", () => {
           expect(() => traceEvents(bytes), vector.id).toThrow(
             ProbeSpanExportError,
           );
+          executed.push(vector.id);
           continue;
         }
         const events = traceEvents(bytes);
@@ -556,6 +597,13 @@ describe("shared Probe SDK conformance vectors", () => {
             want.predecessors,
           );
         });
+        executed.push(vector.id);
+        continue;
+      }
+      if (vector.reject === true) {
+        expect(vector.signal, vector.id).toBe("decide_response");
+        expect(await receiverStatus(bytes), vector.id).toBe(400);
+        executed.push(vector.id);
         continue;
       }
       const decoded = oneLog(bytes);
@@ -613,6 +661,7 @@ describe("shared Probe SDK conformance vectors", () => {
             : BigInt(want.sealed_at_ns),
         );
         expect(signal.activity, vector.id).toBe(activities[want.activity]);
+        executed.push(vector.id);
         continue;
       }
       if (vector.signal === "verdict") {
@@ -624,6 +673,7 @@ describe("shared Probe SDK conformance vectors", () => {
         );
         expect(verdict.id, vector.id).toBe(want.id);
         expect(verdict.outcome, vector.id).toBe(outcomes[want.outcome]);
+        executed.push(vector.id);
         continue;
       }
       if (vector.signal === "event_filter") {
@@ -638,6 +688,7 @@ describe("shared Probe SDK conformance vectors", () => {
           filter.specifications.map((spec) => spec.specificationId),
           vector.id,
         ).toEqual(want.specification_ids);
+        executed.push(vector.id);
         continue;
       }
       const want = vector.decide_response;
@@ -664,7 +715,14 @@ describe("shared Probe SDK conformance vectors", () => {
           action: actions[spec.action],
         })),
       );
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "otlp_signal",
+      "vectors",
+      suite.format_version,
+      executed,
+    );
   });
 });
 

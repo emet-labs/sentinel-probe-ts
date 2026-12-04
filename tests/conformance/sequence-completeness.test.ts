@@ -20,6 +20,7 @@ import {
 } from "../../src/otlp/completeness";
 import { rejectedSpans } from "../../src/otlp/partial-success";
 import { int128ToBigint } from "../../src/util/int128";
+import { writeConformanceReport } from "./report";
 
 // Executes the shared sequence_completeness suite (#461) through the real
 // allocator, heartbeat and partial-success decoder. The suite is found
@@ -149,7 +150,7 @@ function parse(path: string): unknown {
 function loadSuite(): z.infer<typeof suiteSchema> {
   const manifest = z
     .object({
-      format_version: z.literal("1.5.0"),
+      format_version: z.literal("1.6.0"),
       suites: z.array(z.object({ kind: z.string(), path: z.string() })),
       malformed: z.array(z.unknown()),
     })
@@ -443,6 +444,12 @@ describe("sequence_completeness conformance vectors", () => {
     if ("steps" in testCase) {
       it(`scenario ${testCase.id}`, async () => {
         await runScenario(testCase);
+        writeConformanceReport(
+          "sequence_completeness",
+          testCase.id,
+          suite.format_version,
+          [testCase.id],
+        );
       });
     } else {
       it(`partial success ${testCase.id}`, () => {
@@ -452,6 +459,12 @@ describe("sequence_completeness conformance vectors", () => {
         } else {
           expect(rejectedSpans(body)).toBe(BigInt(testCase.rejected_spans));
         }
+        writeConformanceReport(
+          "sequence_completeness",
+          testCase.id,
+          suite.format_version,
+          [testCase.id],
+        );
       });
     }
   }

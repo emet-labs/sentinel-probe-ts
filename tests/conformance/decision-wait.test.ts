@@ -23,12 +23,15 @@ import {
   startVerdictLogReceiver,
   type VerdictLogReceiver,
 } from "../../src/otlp/log-receiver";
+import { writeConformanceReport } from "./report";
 
-// Runs the decision_wait suite (manifest-v1.json, 1.5.0) through the production log receiver
+// Runs the decision_wait suite (manifest-v1.json, 1.6.0) through the production log receiver
 // and ProbeClient.decideFunc. Only the receiver's decisionTimer is injected: `deliver` POSTs
 // the answer golden to the receiver, `expire` calls the timer's expire callback, and `close`
 // closes the receiver (which afterEach then leaves alone). An adapter case with `asks` asks
-// that many times, and only the first may arm. No test reads a wall clock.
+// that many times, and only the first may arm. `expected.delivery` is the receiver's answer
+// to every delivery: 200 when accepted, 400 when refused (an unspecified action), none when no
+// step delivers. No test reads a wall clock.
 
 const root = fileURLToPath(
   new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
@@ -42,6 +45,7 @@ const onWait = z.union([
   z.tuple([z.literal("deliver"), z.literal("expire")]),
   z.tuple([z.literal("close")]),
 ]);
+const delivery = z.enum(["accepted", "refused"]).nullable();
 const gateSpec = z
   .object({
     id: z.string().min(1),
@@ -79,6 +83,7 @@ const gateCase = z
         decide_calls: z.literal(1),
         remaining_transport_budget_ns: uint,
         armed_wait_ns: uint.nullable(),
+        delivery: delivery,
       })
       .strict(),
   })
@@ -100,13 +105,14 @@ const adapterCase = z
       .object({
         result: z.enum(["permit", "deny", "error"]),
         armed_wait_ns: uint.nullable(),
+        delivery: delivery,
       })
       .strict(),
   })
   .strict();
 const suiteSchema = z
   .object({
-    format_version: z.literal("1.5.0"),
+    format_version: z.literal("1.6.0"),
     kind: z.literal("decision_wait"),
     cases: z.array(z.union([gateCase, adapterCase])).min(1),
   })
@@ -120,7 +126,7 @@ function parse(path: string): unknown {
 function loadSuite(): z.infer<typeof suiteSchema> {
   const manifest = z
     .object({
-      format_version: z.literal("1.5.0"),
+      format_version: z.literal("1.6.0"),
       suites: z.array(z.object({ kind: z.string(), path: z.string() })),
       malformed: z.array(z.unknown()),
     })
@@ -146,19 +152,22 @@ interface Harness {
   decide: (request: DecideRequest) => Promise<DecideResponse>;
   armed: bigint[];
   steps: Promise<void>[];
+  statuses: number[];
 }
 
 async function harness(vector: Case): Promise<Harness> {
   const answer = readFileSync(`${root}${vector.answer}`);
   const armed: bigint[] = [];
   const steps: Promise<void>[] = [];
+  const statuses: number[] = [];
   const receiver = await startVerdictLogReceiver({
     decisionTimer: (budgetNs, expire) => {
       armed.push(budgetNs);
       steps.push(
         (async () => {
           for (const step of vector.on_wait) {
-            if (step === "deliver") await deliver(receiver, answer);
+            if (step === "deliver")
+              statuses.push(await deliver(receiver, answer));
             else if (step === "expire") expire();
             else await close(receiver);
           }
@@ -169,13 +178,13 @@ async function harness(vector: Case): Promise<Harness> {
   });
   receivers.push(receiver);
   for (const step of vector.before_ask) {
-    if (step === "deliver") await deliver(receiver, answer);
+    if (step === "deliver") statuses.push(await deliver(receiver, answer));
   }
   const probe = new ProbeClient(
     { sourceHandle: "fixture-source", sentinelBaseUrl: receiver.url },
     receiver,
   );
-  return { receiver, decide: probe.decideFunc(), armed, steps };
+  return { receiver, decide: probe.decideFunc(), armed, steps, statuses };
 }
 
 // Closes a receiver this test owns, so afterEach does not close it a second time.
@@ -187,13 +196,24 @@ async function close(receiver: VerdictLogReceiver): Promise<void> {
 async function deliver(
   receiver: VerdictLogReceiver,
   answer: Uint8Array,
-): Promise<void> {
+): Promise<number> {
   const response = await fetch(receiver.url, {
     method: "POST",
     headers: { "content-type": "application/x-protobuf" },
     body: Buffer.from(answer),
   });
-  expect(response.status).toBe(200);
+  await response.arrayBuffer();
+  return response.status;
+}
+
+function expectDelivery(vector: Case, statuses: number[]): void {
+  const want = vector.expected.delivery;
+  if (want === null) expect(statuses, vector.id).toEqual([]);
+  else {
+    expect(statuses.length, vector.id).toBeGreaterThan(0);
+    for (const status of statuses)
+      expect(status, vector.id).toBe(want === "accepted" ? 200 : 400);
+  }
 }
 
 function expectArmed(vector: Case, armed: bigint[]): void {
@@ -211,8 +231,9 @@ describe("decision_wait conformance vectors", () => {
     const suite = loadSuite();
     const gateCases = suite.cases.filter((vector) => vector.via === "gate");
     expect(gateCases.length).toBeGreaterThan(0);
+    const executed: string[] = [];
     for (const vector of gateCases) {
-      const { decide, armed, steps } = await harness(vector);
+      const { decide, armed, steps, statuses } = await harness(vector);
       const accepted = new Map<string, FailMode>();
       const filter = create(EventFilterSchema, {
         epoch: BigInt(vector.filter.epoch),
@@ -280,7 +301,15 @@ describe("decision_wait conformance vectors", () => {
       );
       expect(readIndex, vector.id).toBe(reads.length);
       expectArmed(vector, armed);
+      expectDelivery(vector, statuses);
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "decision_wait",
+      "gate",
+      suite.format_version,
+      executed,
+    );
   });
 
   it("runs every adapter case against the receiver", async () => {
@@ -289,8 +318,9 @@ describe("decision_wait conformance vectors", () => {
       (vector) => vector.via === "adapter",
     );
     expect(adapterCases.length).toBeGreaterThan(0);
+    const executed: string[] = [];
     for (const vector of adapterCases) {
-      const { decide, armed, steps } = await harness(vector);
+      const { decide, armed, steps, statuses } = await harness(vector);
       const request = create(DecideRequestSchema, {
         requestId: vector.request_id,
       });
@@ -311,6 +341,14 @@ describe("decision_wait conformance vectors", () => {
         expect(result, vector.id).toBe(vector.expected.result);
       }
       expectArmed(vector, armed);
+      expectDelivery(vector, statuses);
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "decision_wait",
+      "adapter",
+      suite.format_version,
+      executed,
+    );
   });
 });

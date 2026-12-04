@@ -9,8 +9,9 @@ import {
   type EventFilter,
 } from "../../src/generated";
 import { createFilterStore } from "../../src/client/filter-store";
+import { writeConformanceReport } from "./report";
 
-// Runs the filter_store suite (manifest-v1.json, 1.5.0) through the production FilterStore.
+// Runs the filter_store suite (manifest-v1.json, 1.6.0) through the production FilterStore.
 // Epochs are decimal strings parsed with BigInt, so values at and above 2^53 stay exact.
 
 const root = fileURLToPath(
@@ -77,7 +78,7 @@ describe("filter_store conformance vectors", () => {
   it("replays every case through the production FilterStore", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.5.0"),
+        format_version: z.literal("1.6.0"),
         suites: z.array(z.object({ kind: z.string(), path: z.string() })),
         malformed: z.array(z.unknown()),
       })
@@ -90,6 +91,7 @@ describe("filter_store conformance vectors", () => {
     const entry = entries[0];
     if (entry === undefined) throw new Error("no filter_store suite");
     const suite = suiteSchema.parse(parse(entry.path));
+    const executed: string[] = [];
     for (const vector of suite.cases) {
       let applied = vector.initial === null ? undefined : build(vector.initial);
       const store = createFilterStore(applied);
@@ -120,6 +122,13 @@ describe("filter_store conformance vectors", () => {
         expect(held?.epoch, at).toBe(epochOf(current.expected.held.epoch));
         expect(store.getEpoch(), at).toBe(epochOf(current.expected.held.epoch));
       });
+      executed.push(vector.id);
     }
+    writeConformanceReport(
+      "filter_store",
+      "vectors",
+      suite.format_version,
+      executed,
+    );
   });
 });

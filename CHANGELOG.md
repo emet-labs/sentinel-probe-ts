@@ -8,6 +8,12 @@
   Sequence Epoch Sentinel accepted as sealed, and the next start declares it as its
   predecessor. Such a restart needs no `rearm-activation`.
 
+### Changed
+
+- A `decide()` after `VerdictLogReceiver.close()` rejects at once with
+  `Error("log receiver closed")` and arms no timer, unless an answer for its request id was
+  already stored (#536).
+
 ## 0.2.0 - 2026-12-03
 
 Pre-MVP milestone 1.

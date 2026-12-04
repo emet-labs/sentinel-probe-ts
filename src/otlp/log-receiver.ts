@@ -45,9 +45,15 @@ export interface VerdictLogReceiver {
    * including an unspecified action, rejects. When no
    * matching log arrives before `remainingTransportBudgetNanoseconds`, the
    * promise rejects with `Error("timeout")` and the gate applies its
-   * existing fail mode.
+   * existing fail mode. A remaining budget under 1 ms has elapsed and arms no
+   * wait. A stored answer is kept for later asks.
    */
   decide(request: DecideRequest): Promise<DecideResponse>;
+  /**
+   * Stops serving. Every pending `decide` rejects with
+   * `Error("log receiver closed")`, and so does a later one unless an answer
+   * for its request id was already stored.
+   */
   close(): Promise<void>;
 }
 
@@ -115,6 +121,7 @@ export function startVerdictLogReceiver(
   const decisionErrors = new Map<string, DecisionDecodeError>();
   const waiters = new Map<string, Set<Waiter>>();
   const decisionTimer = options.decisionTimer ?? defaultDecisionTimer;
+  let closed = false;
 
   const server = createServer((request, response) => {
     void handle(request, response, {
@@ -158,9 +165,11 @@ export function startVerdictLogReceiver(
             decisionErrors,
             waiters,
             decisionTimer,
+            closed,
           );
         },
         close: () => {
+          closed = true;
           failWaiters(waiters, new Error("log receiver closed"));
           return closeServer(server);
         },
@@ -220,11 +229,15 @@ function decideFromLogs(
   decisionErrors: Map<string, DecisionDecodeError>,
   waiters: Map<string, Set<Waiter>>,
   decisionTimer: DecisionTimer,
+  closed: boolean,
 ): Promise<DecideResponse> {
   const failed = decisionErrors.get(request.requestId);
   if (failed !== undefined) return Promise.reject(failed);
   const stored = decisions.get(request.requestId);
   if (stored !== undefined) return Promise.resolve(stored);
+  // A closed receiver can never answer, so it arms nothing (#536), as in Go,
+  // the JVM and .NET.
+  if (closed) return Promise.reject(new Error("log receiver closed"));
   const budgetNs = request.remainingTransportBudgetNanoseconds ?? 0n;
   if (budgetMillis(budgetNs) === 0) return Promise.reject(new Error("timeout"));
   return new Promise((resolve, reject) => {

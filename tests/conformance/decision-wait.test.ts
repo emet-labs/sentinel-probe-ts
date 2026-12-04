@@ -24,10 +24,11 @@ import {
   type VerdictLogReceiver,
 } from "../../src/otlp/log-receiver";
 
-// Runs the decision_wait suite (manifest-v1.json, 1.4.0) through the production log receiver
+// Runs the decision_wait suite (manifest-v1.json, 1.5.0) through the production log receiver
 // and ProbeClient.decideFunc. Only the receiver's decisionTimer is injected: `deliver` POSTs
-// the answer golden to the receiver, `expire` calls the timer's expire callback. No test
-// reads a wall clock.
+// the answer golden to the receiver, `expire` calls the timer's expire callback, and `close`
+// closes the receiver (which afterEach then leaves alone). An adapter case with `asks` asks
+// that many times, and only the first may arm. No test reads a wall clock.
 
 const root = fileURLToPath(
   new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
@@ -39,6 +40,7 @@ const onWait = z.union([
   z.tuple([z.literal("deliver")]),
   z.tuple([z.literal("expire")]),
   z.tuple([z.literal("deliver"), z.literal("expire")]),
+  z.tuple([z.literal("close")]),
 ]);
 const gateSpec = z
   .object({
@@ -90,6 +92,10 @@ const adapterCase = z
     answer: z.string(),
     before_ask: beforeAsk,
     on_wait: onWait,
+    asks: z
+      .string()
+      .regex(/^([2-9]|[1-9][0-9]+)$/)
+      .optional(),
     expected: z
       .object({
         result: z.enum(["permit", "deny", "error"]),
@@ -100,7 +106,7 @@ const adapterCase = z
   .strict();
 const suiteSchema = z
   .object({
-    format_version: z.literal("1.2.0"),
+    format_version: z.literal("1.5.0"),
     kind: z.literal("decision_wait"),
     cases: z.array(z.union([gateCase, adapterCase])).min(1),
   })
@@ -114,7 +120,7 @@ function parse(path: string): unknown {
 function loadSuite(): z.infer<typeof suiteSchema> {
   const manifest = z
     .object({
-      format_version: z.literal("1.4.0"),
+      format_version: z.literal("1.5.0"),
       suites: z.array(z.object({ kind: z.string(), path: z.string() })),
       malformed: z.array(z.unknown()),
     })
@@ -153,7 +159,8 @@ async function harness(vector: Case): Promise<Harness> {
         (async () => {
           for (const step of vector.on_wait) {
             if (step === "deliver") await deliver(receiver, answer);
-            else expire();
+            else if (step === "expire") expire();
+            else await close(receiver);
           }
         })(),
       );
@@ -169,6 +176,12 @@ async function harness(vector: Case): Promise<Harness> {
     receiver,
   );
   return { receiver, decide: probe.decideFunc(), armed, steps };
+}
+
+// Closes a receiver this test owns, so afterEach does not close it a second time.
+async function close(receiver: VerdictLogReceiver): Promise<void> {
+  receivers.splice(receivers.indexOf(receiver), 1);
+  await receiver.close();
 }
 
 async function deliver(
@@ -286,15 +299,17 @@ describe("decision_wait conformance vectors", () => {
           vector.remaining_transport_budget_ns,
         );
       }
-      let result: string;
-      try {
-        const response = await decide(request);
-        result = actions[response.action] ?? "unexpected";
-      } catch {
-        result = "error";
+      for (let ask = 0; ask < Number(vector.asks ?? "1"); ask++) {
+        let result: string;
+        try {
+          const response = await decide(request);
+          result = actions[response.action] ?? "unexpected";
+        } catch {
+          result = "error";
+        }
+        await Promise.all(steps);
+        expect(result, vector.id).toBe(vector.expected.result);
       }
-      await Promise.all(steps);
-      expect(result, vector.id).toBe(vector.expected.result);
       expectArmed(vector, armed);
     }
   });

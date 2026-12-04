@@ -10,7 +10,7 @@ import {
 } from "../../src/generated";
 import { createFilterStore } from "../../src/client/filter-store";
 
-// Runs the filter_store suite (manifest-v1.json, 1.4.0) through the production FilterStore.
+// Runs the filter_store suite (manifest-v1.json, 1.5.0) through the production FilterStore.
 // Epochs are decimal strings parsed with BigInt, so values at and above 2^53 stay exact.
 
 const root = fileURLToPath(
@@ -77,7 +77,7 @@ describe("filter_store conformance vectors", () => {
   it("replays every case through the production FilterStore", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.4.0"),
+        format_version: z.literal("1.5.0"),
         suites: z.array(z.object({ kind: z.string(), path: z.string() })),
         malformed: z.array(z.unknown()),
       })

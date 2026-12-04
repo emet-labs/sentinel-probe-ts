@@ -308,6 +308,40 @@ describe("DecideResponse over OTLP logs", () => {
     expect(error).toBeInstanceOf(Error);
     expect(armed).toBe(0);
   });
+
+  it("fails an ask after close at once and arms no timer, while a stored answer still wins", async () => {
+    let armed = 0;
+    // Not pushed to `receivers`: this test closes it, and afterEach must not close it again.
+    const receiver = await startVerdictLogReceiver({
+      decisionTimer: () => {
+        armed += 1;
+        return () => undefined;
+      },
+    });
+    const posted = await post(
+      receiver,
+      decisionLog("req-stored", DecisionAction.DENY),
+    );
+    expect(posted.status).toBe(200);
+    await receiver.close();
+    const error = await receiver
+      .decide(
+        create(DecideRequestSchema, {
+          requestId: "req-after-close",
+          remainingTransportBudgetNanoseconds: 40_000_000n,
+        }),
+      )
+      .then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+    expect(error).toEqual(new Error("log receiver closed"));
+    expect(armed).toBe(0);
+    const stored = await receiver.decide(
+      create(DecideRequestSchema, { requestId: "req-stored" }),
+    );
+    expect(stored.action).toBe(DecisionAction.DENY);
+  });
 });
 
 function fromGolden(body: Uint8Array): DecideResponse {

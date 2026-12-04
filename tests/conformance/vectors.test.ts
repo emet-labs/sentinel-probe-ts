@@ -348,7 +348,7 @@ describe("shared Probe SDK conformance vectors", () => {
   it("fails closed when the manifest suite registry changes", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.4.0"),
+        format_version: z.literal("1.5.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),
@@ -373,7 +373,7 @@ describe("shared Probe SDK conformance vectors", () => {
   it("rejects the shared malformed corpus by category", () => {
     const manifest = z
       .object({
-        format_version: z.literal("1.4.0"),
+        format_version: z.literal("1.5.0"),
         suites: z.array(
           z.object({ kind: z.string(), path: z.string() }).strict(),
         ),

@@ -75,7 +75,7 @@ describe("DecideResponse over OTLP logs", () => {
     const golden = readFileSync(
       fileURLToPath(
         new URL(
-          "../../../../testdata/otlp/decide-response.bin",
+          "../../testdata/otlp/decide-response.bin",
           import.meta.url,
         ),
       ),

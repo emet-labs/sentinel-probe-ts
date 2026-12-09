@@ -1,4 +1,9 @@
 dist/
 node_modules/
-.generated/
+generated/
 bun.lock
+testdata/
+devbox.json
+README.md
+vitest.config.ts
+.github/

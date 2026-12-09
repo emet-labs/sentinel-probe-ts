@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const manifestPath = fileURLToPath(
   new URL(
-    "../../../../testdata/probe-sdk-conformance/manifest-v1.json",
+    "../../testdata/probe-sdk-conformance/manifest-v1.json",
     import.meta.url,
   ),
 );

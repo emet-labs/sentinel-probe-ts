@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package sentinel.model.v1;
+
+import "sentinel/model/v1/common.proto";
+
+// Whether a published Specification's Evidence Window could be formed on the
+// latest evaluation pass that changed it (ADR-0017, 2026-11-24 addendum, #449).
+enum EvaluabilityState {
+  EVALUABILITY_STATE_UNSPECIFIED = 0;
+  // The Evidence Window cannot be formed. Inconclusive-shaped: never a pass,
+  // never a Verdict.
+  EVALUABILITY_STATE_NOT_EVALUABLE = 1;
+  // The Evidence Window formed. Supersedes an earlier Not Evaluable record;
+  // the Specification's Verdicts are recorded by Binding as usual.
+  EVALUABILITY_STATE_EVALUABLE = 2;
+}
+
+// Why a Specification is Not Evaluable. One vocabulary with the typed 409
+// kinds `POST /v1/evaluate` returns and the Specification-scope
+// `named_reasons` in evidence-lifecycle.json.
+enum NotEvaluableReason {
+  NOT_EVALUABLE_REASON_UNSPECIFIED = 0;
+  NOT_EVALUABLE_REASON_MISSING_SOURCE_EVIDENCE = 1;
+  NOT_EVALUABLE_REASON_MISSING_LAST_EMITTED = 2;
+  NOT_EVALUABLE_REASON_NO_REQUIRED_SOURCES = 3;
+  NOT_EVALUABLE_REASON_INCOMPLETE_EVIDENCE_COVERAGE = 4;
+  NOT_EVALUABLE_REASON_CORPUS_DATA_CLASS = 5;
+  NOT_EVALUABLE_REASON_NO_REVIEWED_MONITOR = 6;
+}
+
+// What a required source is missing for the Evidence Window to form.
+enum NotEvaluableMissing {
+  NOT_EVALUABLE_MISSING_UNSPECIFIED = 0;
+  // The source has no SourceEvidence.
+  NOT_EVALUABLE_MISSING_SOURCE_EVIDENCE = 1;
+  // The source's latest SourceEvidence declares no last_emitted.
+  NOT_EVALUABLE_MISSING_LAST_EMITTED = 2;
+  // Part of the window was reaped by retention.
+  NOT_EVALUABLE_MISSING_REAPED = 3;
+  // Part of the window was declared but never retained.
+  NOT_EVALUABLE_MISSING_NEVER_RETAINED = 4;
+  // A Corpus Event is in the window (ADR-0029).
+  NOT_EVALUABLE_MISSING_CORPUS = 5;
+}
+
+// One required source named by a Not Evaluable record. Never an Event id, a
+// Binding value or a payload.
+message NotEvaluableSource {
+  SourceIdentity source = 1;
+  optional uint64 sequence_epoch = 2;
+  NotEvaluableMissing missing = 3;
+}
+
+// The evaluability of one Specification identity: one append-only revision,
+// written only when the condition (state, reason, sources) changes.
+message SpecificationEvaluability {
+  string specification_id = 1;
+  string specification_version = 2;
+  EvaluabilityState state = 3;
+  // Required on NOT_EVALUABLE; UNSPECIFIED on EVALUABLE.
+  NotEvaluableReason reason = 4;
+  // Canonical source order, no duplicate (source, sequence_epoch, missing)
+  // triple; two epochs of one source are both kept. Empty on EVALUABLE.
+  repeated NotEvaluableSource sources = 5;
+  // The Filter epoch under which this condition was first established; later
+  // passes with the same condition, under any Filter epoch, keep it.
+  optional uint64 filter_epoch = 6;
+  // The Observation Time of the pass that first established this condition.
+  ObservationTime since = 7;
+}

@@ -34,7 +34,7 @@ import { writeConformanceReport } from "./report";
 // step delivers. No test reads a wall clock.
 
 const root = fileURLToPath(
-  new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
+  new URL("../../testdata/probe-sdk-conformance/", import.meta.url),
 );
 const uint = z.string().regex(/^(0|[1-9][0-9]*)$/);
 const beforeAsk = z.union([z.tuple([]), z.tuple([z.literal("deliver")])]);

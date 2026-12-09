@@ -37,7 +37,7 @@ import { enforcementGate } from "../../src/enforcement/enforcement-gate";
 import { bigintToInt128, int128ToBigint } from "../../src/util/int128";
 
 const root = fileURLToPath(
-  new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
+  new URL("../../testdata/probe-sdk-conformance/", import.meta.url),
 );
 const decimal = z.string().regex(/^(0|-?[1-9][0-9]*)$/);
 const header = { format_version: z.literal("1.0.0") };

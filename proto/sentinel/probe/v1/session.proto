@@ -1,0 +1,252 @@
+syntax = "proto3";
+
+package sentinel.probe.v1;
+
+import "sentinel/model/v1/common.proto";
+import "sentinel/model/v1/event.proto";
+import "sentinel/model/v1/filter.proto";
+
+// The native Probe session of ADR-0040 section 3 (EME-120): one long-lived, bidirectional,
+// authenticated stream per source. It carries Event delivery, Filter push, the Probe's
+// acknowledged Filter epoch, completeness and liveness, and the operator halt channel.
+//
+// The payloads are the existing model messages (ADR-0024): ProducerEvent for evidence,
+// EventFilter for the Filter and its epoch, ProducerCompletenessSignal for sequence bounds,
+// completeness, liveness and the acknowledged Filter epoch. Nothing here restates them.
+//
+// Authority split (ADR-0024). A Probe states only what a producer may state. Source Tier,
+// effective capabilities, Integrity, Observation Time and the Data Class are Sentinel's,
+// never trusted because a Probe sent them. The server tells the Probe what it assigned in
+// Welcome.
+//
+// Delivery is at least once. A DeliverySlot (ADR-0035) is the pair
+// (source, ProducerEvent.sequence) where the source is the authenticated session's source
+// and the sequence is a SequenceCoordinate (epoch, sequence). The server drops a duplicate
+// slot idempotently and refuses a conflicting one; the batch acknowledgement reports each
+// Event's disposition by slot.
+//
+// Evolution. Unknown fields are ignored. A receiver must ignore a ProbeMessage or
+// ServerMessage whose oneof case it does not know (the oneof arrives unset), and must not
+// close the session for it. Decide stays on its own service (decision.proto) and its own
+// connection (ADR-0040 section 4); it is not multiplexed here.
+service ProbeService {
+  // The message names are the ADR-0040 vocabulary (ProbeMessage, ServerMessage), which
+  // every SDK and the conformance suite already use, so the standard Request/Response
+  // naming rules are waived for this one RPC.
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc Session(stream ProbeMessage) returns (stream ServerMessage);
+}
+
+// Probe to server.
+message ProbeMessage {
+  oneof message {
+    // Must be the first message of a session, and sent exactly once.
+    Hello hello = 1;
+    EventBatch event_batch = 2;
+    SourceStatus source_status = 3;
+    Heartbeat heartbeat = 4;
+    HaltAck halt_ack = 5;
+  }
+}
+
+// Server to Probe.
+message ServerMessage {
+  oneof message {
+    Welcome welcome = 1;
+    FilterPush filter_push = 2;
+    BatchAck batch_ack = 3;
+    Halt halt = 4;
+    Resume resume = 5;
+    Nack nack = 6;
+  }
+}
+
+// Opens a session. Everything here is a claim: the source handle is resolved in the source
+// registry, and the credential authenticates it.
+message Hello {
+  // The source handle, as in the x-sentinel-source-handle header of the HTTP wire.
+  string source_handle = 1;
+  // The protocol versions this Probe speaks, newest first (for example "1"). The server
+  // picks one and names it in Welcome, or refuses with NACK_REASON_UNSUPPORTED_VERSION.
+  repeated string protocol_versions = 2;
+  // Capabilities this Probe says it supports. Advisory: effective capabilities are the
+  // deployment's (the source registry), and Welcome reports them.
+  repeated sentinel.model.v1.SourceCapability supported_capabilities = 3;
+  // A fresh random value per session, echoed in Welcome. It binds a Welcome to this Hello.
+  bytes session_nonce = 4;
+  // The per-source bearer credential (ADR-0040 section 7), used when the transport carries
+  // no `authorization` metadata. When both are present the transport metadata is used.
+  // It is never logged or echoed.
+  string credential = 5;
+  // Compression the Probe can decode on server messages: "identity" or "gzip".
+  repeated string accepted_compression = 6;
+}
+
+message Welcome {
+  // The negotiated protocol version, one of Hello.protocol_versions.
+  string protocol_version = 1;
+  // Echo of Hello.session_nonce.
+  bytes session_nonce = 2;
+  // Sentinel-assigned identity for this session, for audit and correlation.
+  string session_id = 3;
+  // The lease (ADR-0040 section 5). If the Probe loses contact for longer than this, it
+  // applies each matched Specification's fail mode as if every decision had timed out.
+  // A relative duration on the Probe's monotonic clock, never an absolute deadline.
+  uint64 lease_duration_nanoseconds = 4;
+  // The most Events the Probe may have in flight (sent, unacknowledged) at once.
+  uint32 initial_credits = 5;
+  // The source tier and capabilities Sentinel assigned (ADR-0024). Not negotiable.
+  sentinel.model.v1.SourceTier effective_tier = 6;
+  repeated sentinel.model.v1.SourceCapability effective_capabilities = 7;
+}
+
+// Events with their DeliverySlot identity (ADR-0035), carried in each ProducerEvent.sequence.
+message EventBatch {
+  // Chosen by the Probe, unique within the session, echoed in BatchAck. It is a correlation
+  // handle only; idempotency is by DeliverySlot, not by batch id.
+  uint64 batch_id = 1;
+  repeated sentinel.model.v1.ProducerEvent events = 2;
+}
+
+// Why one Event of a batch was or was not stored.
+enum EventDisposition {
+  EVENT_DISPOSITION_UNSPECIFIED = 0;
+  // Stored.
+  EVENT_DISPOSITION_ACCEPTED = 1;
+  // The DeliverySlot was already stored with identical content; dropped idempotently.
+  // Either of ACCEPTED and DUPLICATE means Sentinel durably holds the Event. In a batch that
+  // also redelivers Events the server may report a newly stored Event as DUPLICATE: a Probe
+  // may rely on "held", not on which delivery stored it.
+  EVENT_DISPOSITION_DUPLICATE = 2;
+  // The DeliverySlot was already stored with different content (ADR-0035). Not stored.
+  EVENT_DISPOSITION_REFUSED_CONFLICT = 3;
+  // The Event lies above a closed completeness boundary (ADR-0035). Not stored.
+  EVENT_DISPOSITION_REFUSED_ABOVE_BOUNDARY = 4;
+  // The Event is outside the source's contract: undeclared capability, or it fails
+  // validation. Not stored.
+  EVENT_DISPOSITION_REFUSED_OUT_OF_CONTRACT = 5;
+  // Sentinel could not store it now (for example the store is unavailable). The Probe may
+  // resend the same slot.
+  EVENT_DISPOSITION_RETRY_LATER = 6;
+}
+
+message EventResult {
+  sentinel.model.v1.SequenceCoordinate slot = 1;
+  EventDisposition disposition = 2;
+  // Human-readable detail for a refusal. Not a stable contract.
+  string detail = 3;
+}
+
+// The acknowledgement and refreshed flow-control credits for one EventBatch.
+message BatchAck {
+  uint64 batch_id = 1;
+  // One result per Event of the batch, in batch order.
+  repeated EventResult results = 2;
+  // Per sequence epoch, the highest sequence among the slots this session has had
+  // acknowledged as held (ACCEPTED or DUPLICATE). It is not a contiguity claim and never
+  // decreases within a session: gaps are judged from the Probe's own SourceStatus
+  // (complete_through), not from this field.
+  repeated sentinel.model.v1.SequenceCoordinate high_water_marks = 3;
+  // The in-flight Event allowance after this acknowledgement (absolute, not a delta).
+  uint32 credits = 4;
+}
+
+// The Probe's source status: sequence bounds, completeness, liveness and the actual
+// acknowledged Filter epoch, all carried by the model's completeness signal.
+message SourceStatus {
+  sentinel.model.v1.ProducerCompletenessSignal signal = 1;
+}
+
+// Keeps the lease alive when the Probe has nothing else to send. It carries no evidence.
+message Heartbeat {
+  // The Probe's own clock reading, for audit. Never an authority for Observation Time.
+  sentinel.model.v1.OccurrenceTime sent_at = 1;
+}
+
+// A versioned Event Filter and its epoch (ADR-0006). The epoch is in the Filter. The Probe
+// acknowledges it by reporting the epoch in SourceStatus, not here: acknowledged means the
+// Probe is actually applying it.
+message FilterPush {
+  sentinel.model.v1.EventFilter filter = 1;
+}
+
+enum HaltScopeKind {
+  HALT_SCOPE_KIND_UNSPECIFIED = 0;
+  HALT_SCOPE_KIND_SOURCE = 1;
+  HALT_SCOPE_KIND_SPECIFICATION = 2;
+  HALT_SCOPE_KIND_ALL = 3;
+}
+
+// The scope of an operator halt. A Probe that does not recognise a kind (the enum is open)
+// acknowledges it and treats it as source-wide, the safe reading (ADR-0040 section 5).
+message HaltScope {
+  HaltScopeKind kind = 1;
+  // Set when kind is SPECIFICATION.
+  string specification_id = 2;
+}
+
+// An operator halt (ADR-0040 section 5.2). While in force the SDK's enforcement gate denies
+// ask-and-block Events in scope; ship-async evidence keeps flowing. A halt never rewrites
+// a Verdict and never turns a detect-only Specification into an enforced one.
+message Halt {
+  string halt_id = 1;
+  HaltScope scope = 2;
+  string reason = 3;
+  // Relative duration, measured by the Probe on its own monotonic clock from the moment it
+  // receives the Halt. Never an absolute deadline.
+  uint64 duration_nanoseconds = 4;
+}
+
+// Ends a halt early.
+message Resume {
+  string halt_id = 1;
+}
+
+enum HaltAckState {
+  HALT_ACK_STATE_UNSPECIFIED = 0;
+  // The Probe is holding ask-and-block actions in scope.
+  HALT_ACK_STATE_IN_FORCE = 1;
+  // The Probe has no ask-and-block capability and cannot hold an action (cannot-halt).
+  HALT_ACK_STATE_CANNOT_HALT = 2;
+  // The halt ended (duration elapsed or Resume received).
+  HALT_ACK_STATE_ENDED = 3;
+}
+
+message HaltAck {
+  string halt_id = 1;
+  HaltAckState state = 2;
+  // The scope the Probe applied. An unrecognised scope is reported as SOURCE.
+  HaltScope applied_scope = 3;
+  // What remains of the duration on the Probe's monotonic clock, when IN_FORCE.
+  uint64 remaining_duration_nanoseconds = 4;
+}
+
+enum NackReason {
+  NACK_REASON_UNSPECIFIED = 0;
+  // No credential, or one that does not authenticate the source handle.
+  NACK_REASON_UNAUTHENTICATED = 1;
+  // The source handle is not in the source registry.
+  NACK_REASON_UNKNOWN_SOURCE = 2;
+  NACK_REASON_UNSUPPORTED_VERSION = 3;
+  // A message out of order (no Hello first, a second Hello) or one that cannot be decoded.
+  NACK_REASON_PROTOCOL_VIOLATION = 4;
+  // The Probe sent more in-flight Events than its credits allow.
+  NACK_REASON_CREDITS_EXCEEDED = 5;
+  // Sentinel cannot serve the session now. The Probe may reconnect with backoff.
+  NACK_REASON_UNAVAILABLE = 6;
+  // A well-formed message that Sentinel refused under its admission rules, for example a
+  // SourceStatus that would regress or reopen a closed sequence epoch (ADR-0035). The detail
+  // names the rule. The session stays open, and the refused message stored nothing.
+  NACK_REASON_REFUSED = 7;
+}
+
+// A refusal of a message or of the session. For a session-level reason the server closes
+// the stream after sending it. A refused request stores nothing.
+message Nack {
+  NackReason reason = 1;
+  // Set when the Nack answers a specific EventBatch.
+  optional uint64 batch_id = 2;
+  // Human-readable detail. Not a stable contract.
+  string detail = 3;
+}

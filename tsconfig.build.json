@@ -17,10 +17,10 @@
     "declaration": true,
     "declarationMap": true,
     "outDir": "dist",
-    "rootDir": "../..",
+    "rootDir": ".",
     "types": ["node"],
     "paths": {
-      "@sentinel-proto-gen/*": ["../../.generated/typescript/*"],
+      "@sentinel-proto-gen/*": ["./generated/*"],
       "@bufbuild/protobuf": ["./node_modules/@bufbuild/protobuf"],
       "@bufbuild/protobuf/codegenv2": [
         "./node_modules/@bufbuild/protobuf/dist/esm/codegenv2/index.d.ts"

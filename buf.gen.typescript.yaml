@@ -9,5 +9,5 @@ inputs:
 plugins:
   - remote: buf.build/bufbuild/es:v2.10.0
     revision: 1
-    out: .generated/typescript
+    out: generated
     opt: target=ts

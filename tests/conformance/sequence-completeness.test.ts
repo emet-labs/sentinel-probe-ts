@@ -26,7 +26,7 @@ import { writeConformanceReport } from "./report";
 // allocator, heartbeat and partial-success decoder. The suite is found
 // through manifest-v1.json, never by a hard-coded path.
 const root = fileURLToPath(
-  new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
+  new URL("../../testdata/probe-sdk-conformance/", import.meta.url),
 );
 const uint = z.string().regex(/^(0|[1-9][0-9]*)$/);
 const optionalUint = uint.nullable();

@@ -15,7 +15,7 @@ import { writeConformanceReport } from "./report";
 // Epochs are decimal strings parsed with BigInt, so values at and above 2^53 stay exact.
 
 const root = fileURLToPath(
-  new URL("../../../../testdata/probe-sdk-conformance/", import.meta.url),
+  new URL("../../testdata/probe-sdk-conformance/", import.meta.url),
 );
 const uint = z.string().regex(/^(0|[1-9][0-9]*)$/);
 const fixtureFilter = z

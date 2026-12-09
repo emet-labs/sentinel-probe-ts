@@ -5,7 +5,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@sentinel-proto-gen": new URL(
-        "../../.generated/typescript",
+        "./generated",
         import.meta.url,
       ).pathname,
     },

@@ -1,4 +1,4 @@
-// @sentinel/probe-sdk — public entry point.
+// @emetlabs/probe-sdk — public entry point.
 //
 // The TypeScript Probe SDK reference implementation. Implements against the locked proto
 // contract (#27, closed). The SDK:
